@@ -91,3 +91,17 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
+- `decode_window_tokens=256`: local development diagnostic, off by default. At each completed solo decode window,
+  print an interval once at least N generated tokens have accumulated (1..65536; 0 disables it), and any nonempty
+  remainder at normal loop exit. Use `--exp decode_window_tokens=256` or `"exp": "decode_window_tokens=256"`
+  in the engine config. Use `parallel: 1`; batch-slot runs and PPL scoring are excluded.
+  `basalt decode window:` lines are stderr diagnostics, not protocol lines. Token ranges are zero-based, end exclusive,
+  relative to this engine run (not the full HTTP conversation). `context` is the end of the last committed window.
+  `tg` uses steady-clock wall time; Unix millisecond timestamps let the lines be aligned with external hardware logs.
+  The interval includes host work and may include folded prompt rows in its first window; `folded` identifies them.
+  `rows` and `kept` count verifier rows, not output tokens. Draft counts use the same acceptance semantics as DONE
+  (accepted/offered, which can include accepted drafts beyond the output limit). `suffix_drafts` are lookup drafts;
+  `other_drafts` are the remaining drafts (MTP for Flash-Next). Expert hits/lookups/offloaded/files are deltas of the
+  model's existing counters, including speculative work, not per-token hit rates. The experiment adds no CUDA events,
+  synchronization or routing changes; logging overhead means it should be disabled for final A/B measurements.
+  Intervals on failed requests may be incomplete; this is not a GPU execution-time profiler.

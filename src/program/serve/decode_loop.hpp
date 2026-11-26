@@ -7,6 +7,8 @@
 #include "request.hpp"
 #include "logprobs.hpp"
 #include "reply_rows.hpp"
+#include "decode_window_stats.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::program::serve {
 
@@ -32,6 +34,51 @@ Flow Request::decode_loop(B& b) {
     d0 = Clock::now();
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
+
+    // Solo runs only: the batch scheduler can interleave other requests and their expert counts.
+    // The experiment does not change the window, its timing stamps or the protocol on stdout.
+    const double interval_arg = basalt::core::exp_flag("decode_window_tokens");
+    const int interval_period = decode_window_period(interval_arg);
+    if (interval_arg != 0.0 && interval_period == 0)
+        basalt::log::warn("basalt decode window", "decode_window_tokens must be an integer in 1..65536 (0 disables it)");
+    DecodeWindowStats interval(runtime_.o.batch == 0 && !in_slot && ppl == nullptr ? interval_period : 0);
+    Clock::time_point interval_t0{};
+    int64_t request_unix_ms = 0, interval_unix_ms = 0, interval_tokens0 = 0;
+    LookupCounts interval_look0{};
+    const auto unix_ms = [] {
+        return (int64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    if (interval.enabled()) {
+        interval_t0 = Clock::now();
+        request_unix_ms = interval_unix_ms = unix_ms();
+        interval_look0 = runtime_.lookup_counts();
+    }
+    const auto report_interval = [&](bool final) {
+        if (!interval.due(final)) return;
+        const auto now = Clock::now();
+        const int64_t end_ms = unix_ms();
+        const LookupCounts look = runtime_.lookup_counts();
+        const DecodeWindowCounts c = interval.take();
+        const double ms = std::chrono::duration<double, std::milli>(now - interval_t0).count();
+        basalt::log::info("basalt decode window",
+            "request_unix_ms=%lld start_unix_ms=%lld end_unix_ms=%lld token_begin=%lld token_end=%lld "
+            "context=%lld tokens=%lld ms=%.3f tg=%.2f windows=%lld rows=%lld kept=%lld folded=%lld "
+            "other_drafts=%lld/%lld suffix_drafts=%lld/%lld hits=%lld lookups=%lld offloaded=%lld files=%lld partial=%d",
+            (long long) request_unix_ms, (long long) interval_unix_ms, (long long) end_ms,
+            (long long) interval_tokens0, (long long) (interval_tokens0 + c.tokens), (long long) c.context,
+            (long long) c.tokens, ms, ms > 0.0 ? 1000.0 * (double) c.tokens / ms : 0.0,
+            (long long) c.windows, (long long) c.rows, (long long) c.kept, (long long) c.folded,
+            (long long) c.other_accepted, (long long) c.other_offered,
+            (long long) c.suffix_accepted, (long long) c.suffix_offered,
+            (long long) (look.hits - interval_look0.hits), (long long) (look.lookups - interval_look0.lookups),
+            (long long) (look.offloaded - interval_look0.offloaded), (long long) (look.files - interval_look0.files),
+            final ? 1 : 0);
+        interval_tokens0 += c.tokens;
+        interval_t0 = now;
+        interval_unix_ms = end_ms;
+        interval_look0 = look;
+    };
 
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     std::vector<float> lp_rows;             // logprobs=K: the picks' rows (row_logprobs)
@@ -209,6 +256,10 @@ Flow Request::decode_loop(B& b) {
             if (timed_round && !eos) b.observe_policy(from_sfx, T, a, sfx_match, round0);
         }
         b.mark_loop_end();
+        if (interval.enabled()) {
+            interval.note((int) (produced_n - sent0), T, keep, e0, a - e0, from_sfx, p + keep);
+            report_interval(false);
+        }
         if (eos) { finish = "stop"; break; }
         if (grammar_dead) { finish = "error"; break; }
         b.shed_low();
@@ -221,6 +272,7 @@ Flow Request::decode_loop(B& b) {
         basalt::log::info("basalt grammar", "%lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)",
                      (long long) gguard->windows(), (long long) grammar_resamples, gguard->ms(),
                      gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
+    if (interval.enabled()) report_interval(true);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());

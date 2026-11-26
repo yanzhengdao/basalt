@@ -2,6 +2,8 @@
 // (core/expert_map.hpp): windows and drafts by position per slot, a round's lookups to every slot in it, a request's
 // start from zero, the lines' text; the sample's spread, determinism and counting.
 #include "console_stats.hpp"
+#include "decode_window_stats.hpp"
+#include <limits>
 #include "basalt/core/expert_map.hpp"
 
 #include <cstdio>
@@ -67,6 +69,41 @@ void timing() {
     CHECK(s.due(t0 + std::chrono::milliseconds(700), false));
 }
 
+void decode_intervals() {
+    CHECK(decode_window_period(0) == 0);
+    CHECK(decode_window_period(256) == 256);
+    CHECK(decode_window_period(65536) == 65536);
+    CHECK(decode_window_period(65537) == 0);
+    CHECK(decode_window_period(-1) == 0);
+    CHECK(decode_window_period(1.5) == 0);
+    CHECK(decode_window_period(std::numeric_limits<double>::infinity()) == 0);
+    CHECK(decode_window_period(std::numeric_limits<double>::quiet_NaN()) == 0);
+
+    DecodeWindowStats off(0);
+    off.note(4, 4, 4, 0, 3, false, 8);
+    CHECK(!off.enabled() && !off.due(true) && off.take().tokens == 0);
+
+    DecodeWindowStats s(4);
+    CHECK(s.enabled() && !s.due(true));
+    s.note(1, 5, 5, 4, 0, false, 100);
+    CHECK(!s.due());
+    s.note(2, 4, 2, 0, 1, true, 102);
+    CHECK(!s.due());
+    s.note(3, 4, 3, 0, 2, false, 105);
+    CHECK(s.due());   // the complete speculative window may cross the interval threshold
+    const auto c = s.take();
+    CHECK(c.tokens == 6 && c.windows == 3 && c.rows == 13 && c.kept == 10 && c.folded == 4);
+    CHECK(c.context == 105 && c.other_offered == 3 && c.other_accepted == 2);
+    CHECK(c.suffix_offered == 3 && c.suffix_accepted == 1);
+    CHECK(!s.due(true));
+    s.note(1, 4, 1, 0, 3, false, 106);   // accepted drafts may exceed emitted tokens at a length stop
+    CHECK(!s.due() && s.due(true));
+    const auto tail = s.take();
+    CHECK(tail.tokens == 1 && tail.windows == 1 && tail.other_accepted == 3 && tail.other_offered == 3);
+    CHECK(tail.context == 106 && tail.rows == 4 && tail.kept == 1 && tail.folded == 0 && tail.suffix_offered == 0);
+    CHECK(!s.due(true));
+}
+
 void map_line() {
     CHECK(ConsoleStats::map_line(20480, {0, 1, 2, 3}, {5, 0, 1, 2}) == "XMAP 20480 0123 5,0,1,2\n");
 }
@@ -104,6 +141,7 @@ void sample() {
 int main() {
     slot_counts();
     timing();
+    decode_intervals();
     map_line();
     sample();
     if (g_fail) return 1;
