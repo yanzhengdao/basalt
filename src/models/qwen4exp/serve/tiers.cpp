@@ -5,6 +5,13 @@
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
+constexpr size_t adaptive_round_cap(size_t base, bool saturated, bool no_boost) {
+    return saturated && !no_boost ? base * (size_t) kSatBoost : base;
+}
+static_assert(adaptive_round_cap(24, false, false) == 24);
+static_assert(adaptive_round_cap(24, true, false) == 96);
+static_assert(adaptive_round_cap(24, true, true) == 24);
+
 bool sync_event(cudaEvent_t ev, const char* what) {
     const cudaError_t e = cudaEventSynchronize(ev);
     if (e != cudaSuccess) {
@@ -362,7 +369,10 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     // the base share goes first, then the peer takes its own from the rest, then a saturated pipeline's extra
     // swaps take what the peer left: a large round never takes the peer's candidates
     const size_t base = (size_t) o.adapt_swaps;
-    const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
+    // Bound speculative promotion traffic by the configured round size in the opt-in single-GPU experiment.
+    // Keep the fixed window publication order; do not decide residency from CUDA event timing.
+    const bool no_boost = adapt_fast && o.batch == 0 && basalt::core::exp_flag("adapt_no_boost", 0) != 0;
+    const size_t cap = adaptive_round_cap(base, xq_saturated, no_boost);
     xq_saturated = n_ranked >= base * (size_t) kSatRatio;
     if (swaps.size() > cap) swaps.resize(cap);
     // a round with base share to spare spends it on experts routed about once lately

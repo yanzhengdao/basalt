@@ -6,6 +6,21 @@
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
+template <class S, class F>
+decltype(auto) adapt_timed(bool enabled, S& s, F&& fn) {
+    if (!enabled) return fn();
+    using Clock = std::chrono::steady_clock;
+    struct Timer {
+        S& s;
+        Clock::time_point start;
+        ~Timer() {
+            s.ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            ++s.calls;
+        }
+    };
+    const Timer timer{s, Clock::now()};
+    return fn();
+}
 // --draft-log FILE: one line per window (T, accepted, draft probabilities, ms) for draft-policy study
 FILE* draft_log_file() {
     static FILE* const f = basalt::core::diagnostics().draft_log.empty() ? nullptr
@@ -77,6 +92,9 @@ void QfnRequest::decode_state_begin() {
 void QfnRequest::decode_stats_begin() {
     // --decode-timing: where a request's decode time goes (one line per request)
     dec_timing = basalt::core::diagnostics().decode_timing;
+    adapt_stats = {};
+    adapt_stats.enabled = runtime_.o.batch == 0 && !in_slot && ppl == nullptr &&
+                          basalt::core::exp_flag("adapt_stage_timing", 0) != 0;
 
     ds0 = dec_snap();
     // Only attribute the shared pool's counters to a solo request; exclude batch admissions and quality scoring.
@@ -146,21 +164,26 @@ inline int QfnRequest::before_window(int T, int64_t) {
         // an adaptive round's swaps land before the second window after it (a fixed window, so reproducible),
         // applied beside the draft before it (apply_thr) when their copies are done; what that moved to the
         // peer lands one window later
-        if (apply_thr.joinable()) apply_thr.join();
+        if (apply_thr.joinable())
+            adapt_timed(adapt_stats.enabled, adapt_stats.apply_join, [&] { apply_thr.join(); });
         if (copy_live && copy_done) {   // the RAM copies are done: their bookkeeping, between windows
             basalt::core::decode_events().tag(1u << 3);
-            runtime_.src.commit_exchanges();
+            adapt_timed(adapt_stats.enabled, adapt_stats.ram_commit, [&] { runtime_.src.commit_exchanges(); });
             copy_live = false;
         }
         ++adapt_age;
         if (adapt_age >= 2 && !(applied_early && adapt_age == 2)) {
             if (!runtime_.pending.empty()) basalt::core::decode_events().tag(1u << 1);
-            runtime_.apply_pending(true);
+            adapt_timed(adapt_stats.enabled, adapt_stats.main_apply, [&] { runtime_.apply_pending(true); });
         }
         // the elastic KV: the next window's cells backed before it runs (between windows, rare)
         if (runtime_.kv_floor > 0 && p + T + 64 > basalt::core::session_kv_cells(*runtime_.rsp)) {
-            if (adapt_thr.joinable()) adapt_thr.join();
-            if (copy_live) { runtime_.src.commit_exchanges(); copy_live = false; }   // as at the request's end
+            if (adapt_thr.joinable())
+            adapt_timed(adapt_stats.enabled, adapt_stats.adapt_join, [&] { adapt_thr.join(); });
+            if (copy_live) {
+                adapt_timed(adapt_stats.enabled, adapt_stats.ram_commit, [&] { runtime_.src.commit_exchanges(); });
+                copy_live = false;
+            }   // as at the request's end
             if (!runtime_.kv_fit(*runtime_.rsp, p + runtime_.kKvGrowCells, runtime_.err, true, p + runtime_.kKvWindowCells)) {
                 if (runtime_.kv_short) {
                     kv_stop = runtime_.err;
@@ -187,16 +210,21 @@ inline void QfnRequest::spawn_adapt(bool early) {
                     basalt::core::decode_events().stamp(8);
                     std::vector<QfnRuntime::Swap> ranked;
                     const bool pre = early && runtime_.xq_stage == 0;
-                    if (pre) runtime_.rank_swaps(ranked, runtime_.xq_across);
+                    if (pre) adapt_timed(adapt_stats.enabled, adapt_stats.early_rank,
+                                         [&] { runtime_.rank_swaps(ranked, runtime_.xq_across); });
                     const double ms_pre = ms(ta);
                     basalt::core::SpinWait spin;
                     while (early && adapt_go.load(std::memory_order_acquire) == 0) spin();
                     if (early && adapt_go.load(std::memory_order_acquire) != 1) return;
                     const auto tb = Clock::now();
-                    adapt_ok = runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre ? &ranked : nullptr);
+                    adapt_ok = adapt_timed(adapt_stats.enabled, adapt_stats.work, [&] {
+                        return runtime_.xq_stage != 0 ? runtime_.xq_advance(false) : runtime_.xq_round(pre ? &ranked : nullptr);
+                    });
                     basalt::core::decode_events().stamp(6);
                     std::string perr;
-                    if (adapt_ok && !runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                    if (adapt_ok && !adapt_timed(adapt_stats.enabled, adapt_stats.presync,
+                                                [&] { return runtime_.ver.dm_presync(perr); }))
+                        basalt::log::warn("basalt serve", "%s", perr.c_str());
                     basalt::core::decode_events().stamp(7);
                     basalt::core::decode_gaps().hms[20] += ms_pre + ms(tb);
                 });
@@ -206,10 +234,12 @@ inline void QfnRequest::spawn_adapt(bool early) {
             adapt_age = 0;
             adapt_thr.run([&] {
                 const auto ta = Clock::now();
-                adapt_ok = runtime_.adapt();
+                adapt_ok = adapt_timed(adapt_stats.enabled, adapt_stats.work, [&] { return runtime_.adapt(); });
                 if (adapt_ok) {   // the evictions' residency, uploaded beside the draft
                     std::string perr;
-                    if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                    if (!adapt_timed(adapt_stats.enabled, adapt_stats.presync,
+                                     [&] { return runtime_.ver.dm_presync(perr); }))
+                        basalt::log::warn("basalt serve", "%s", perr.c_str());
                 }
                 basalt::core::decode_gaps().hms[20] += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             });
@@ -249,11 +279,16 @@ inline void QfnRequest::tier_after_commit() {
                 basalt::core::decode_events().tag(1u << 2);
                 apply_thr.run([&, boundary, copies] {
                     if (boundary) {
-                        runtime_.apply_pending(true, false);
+                        adapt_timed(adapt_stats.enabled, adapt_stats.apply_work,
+                                    [&] { runtime_.apply_pending(true, false); });
                         std::string perr;
-                        if (!runtime_.ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
+                        if (!adapt_timed(adapt_stats.enabled, adapt_stats.apply_presync,
+                                         [&] { return runtime_.ver.dm_presync(perr); }))
+                            basalt::log::warn("basalt serve", "%s", perr.c_str());
                     }
-                    if (copies) copy_done = !runtime_.src.exchanges_staged() || runtime_.src.copy_exchanges(8ull << 20);
+                    if (copies) copy_done = adapt_timed(adapt_stats.enabled, adapt_stats.ram_copy, [&] {
+                        return !runtime_.src.exchanges_staged() || runtime_.src.copy_exchanges(8ull << 20);
+                    });
                 });
             }
         }
@@ -261,7 +296,8 @@ inline void QfnRequest::tier_after_commit() {
 inline void QfnRequest::tier_finish() {
     int wait = 0;
     if (adapt_early) adapt_go.compare_exchange_strong(wait, 2);
-    if (adapt_thr.joinable()) adapt_thr.join();
+    if (adapt_thr.joinable())
+        adapt_timed(adapt_stats.enabled, adapt_stats.adapt_join, [&] { adapt_thr.join(); });
 }
 
 inline bool QfnRequest::run_window(int T, int e0, int& TB) {
@@ -475,8 +511,10 @@ inline void QfnRequest::window_timing(int T, int a, bool from_sfx, Clock::time_p
 }
 
 void QfnRequest::decode_end() {
-    if (apply_thr.joinable()) apply_thr.join();
-    if (copy_live) runtime_.src.commit_exchanges();   // swaps applied early: the rest of their copies
+    if (apply_thr.joinable())
+        adapt_timed(adapt_stats.enabled, adapt_stats.apply_join, [&] { apply_thr.join(); });
+    if (copy_live) adapt_timed(adapt_stats.enabled, adapt_stats.ram_commit,
+                              [&] { runtime_.src.commit_exchanges(); });   // swaps applied early: the rest of their copies
     copy_live = false;
 }
 

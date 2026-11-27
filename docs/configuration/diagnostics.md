@@ -121,3 +121,17 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   The diagnostic reports only the flat native pool (grouped L3 execution is not instrumented). A grouped pool
   returns no stage snapshot; it retains its upstream scheduling and counters.
   Clock reads can perturb small tasks; disable for throughput A/B comparisons. No kernel, routing or task sizing changes.
+
+- `adapt_stage_timing=1`: local Flash-Next solo-decode diagnostic, off by default. At request completion, the
+  `basalt adapt stages:` line reports host-observed elapsed milliseconds and call counts (ms/count) for early
+  ranking, adaptive work (including internal waits and non-early ranking), external presync, application of pending
+  moves, and RAM exchanges. Join times measure the caller's wait for background jobs; these, main_apply and ram_commit
+  occur on the request thread. Other timings can overlap verification/drafting and must not be added to join times.
+  The counters do not measure GPU DMA duration, bytes, or waits inside GPU landed-word kernels. Swap/deferred counts
+  refer to the decode interval before the final tier drain. No additional CUDA events or synchronization.
+- `adapt_no_boost=1`: local opt-in Flash-Next single-GPU, non-batched experiment. Disable the saturated-round
+  multiplier (normally 4x `adapt-swaps`) while retaining ranking, cadence, decay, and fixed window publication.
+  This caps the round's selected swaps, not all PCIe traffic. Defaults remain unchanged. The smaller rounds can
+  reduce bus/CPU memory contention, but can also reduce GPU hit rate and change tier placement and rounding.
+  Compare 0 and 1 with the same initial profile/placement, prompt, seed, and system session; check greedy outputs,
+  throughput, acceptance and stage timings. Disable diagnostics for final speed comparisons.

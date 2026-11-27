@@ -34,6 +34,26 @@ Flow QfnRequest::complete_begin() {
         const std::string pr = runtime_.ver.profile_report();
         if (!pr.empty()) basalt::log::raw("basalt decode GPU stages (ms/window):%s\n", pr.c_str());
     }
+    if (adapt_stats.enabled && dec_windows > 0) {
+        const auto& a = adapt_stats;
+        basalt::log::info("basalt adapt stages",
+            "windows=%lld swaps=%lld deferred=%lld early_rank_ms=%.3f/%llu work_ms=%.3f/%llu "
+            "presync_ms=%.3f/%llu apply_work_ms=%.3f/%llu apply_presync_ms=%.3f/%llu "
+            "ram_copy_ms=%.3f/%llu adapt_join_ms=%.3f/%llu apply_join_ms=%.3f/%llu "
+            "main_apply_ms=%.3f/%llu ram_commit_ms=%.3f/%llu",
+            (long long) dec_windows, (long long) (runtime_.xq_swapped - swapped0),
+            (long long) (runtime_.xq_noplace - noplace0),
+            a.early_rank.ms, (unsigned long long) a.early_rank.calls,
+            a.work.ms, (unsigned long long) a.work.calls,
+            a.presync.ms, (unsigned long long) a.presync.calls,
+            a.apply_work.ms, (unsigned long long) a.apply_work.calls,
+            a.apply_presync.ms, (unsigned long long) a.apply_presync.calls,
+            a.ram_copy.ms, (unsigned long long) a.ram_copy.calls,
+            a.adapt_join.ms, (unsigned long long) a.adapt_join.calls,
+            a.apply_join.ms, (unsigned long long) a.apply_join.calls,
+            a.main_apply.ms, (unsigned long long) a.main_apply.calls,
+            a.ram_commit.ms, (unsigned long long) a.ram_commit.calls);
+    }
     if (!cpu_stage0.threads.empty()) {
         const auto now = runtime_.pool.stage_snapshot();
         using StageThread = basalt::kernels::cpu::ExpertPool::StageThread;

@@ -171,6 +171,13 @@ private:
     int64_t offload0{};
     int adapt_age{};
     bool applied_early{};
+    // Each timing field has one writer; the request reads them after both jobs join.
+    struct AdaptTime { double ms{}; uint64_t calls{}; };
+    struct AdaptStats {
+        bool enabled{};
+        AdaptTime early_rank, work, presync, apply_work, apply_presync, ram_copy;
+        AdaptTime adapt_join, apply_join, main_apply, ram_commit;
+    } adapt_stats{};
     JobRunner apply_thr{};
     JobRunner adapt_thr{};
     bool copy_live{};

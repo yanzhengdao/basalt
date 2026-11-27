@@ -30,3 +30,12 @@ sampling and model, keep VM load consistent, and disable diagnostics for final t
 and spread rather than only a peak. If a faster revision is reproducible, preserve its exact commit, sanitized
 config and full compatible binary/server/profile bundle locally, then create a milestone tag with approval.
 Record failed experiments as well. Avoid attributing changes in token stream or machine state to code.
+
+## Adaptive traffic experiment
+
+The existing QFN fast adaptive path may select four times the configured swap count when saturated. The local
+`adapt_no_boost=1` experiment limits this to the configured count in single-GPU non-batched sessions; it leaves
+publication at fixed windows. This is not a direct port of PolyStrata's upload-ahead queue guard (5d25761), since
+QFN has a different staged transfer and landed-word protocol. The independent `adapt_stage_timing=1` diagnostic
+reports host work and exposed join time without new CUDA synchronization. Default behaviour is retained. Source
+inspection and compile-time cap checks only so far; Windows build, greedy comparison and ABBA benchmarks pending.
