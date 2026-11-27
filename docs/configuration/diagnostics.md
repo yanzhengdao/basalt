@@ -135,3 +135,10 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   reduce bus/CPU memory contention, but can also reduce GPU hit rate and change tier placement and rounding.
   Compare 0 and 1 with the same initial profile/placement, prompt, seed, and system session; check greedy outputs,
   throughput, acceptance and stage timings. Disable diagnostics for final speed comparisons.
+
+- `adapt_boost=1|2|3|4`: saturated-round multiplier for single-GPU, non-batched Flash-Next. Default 4;
+  `adapt_no_boost=1` takes precedence for compatibility with the first experiment. Normal rounds retain
+  the base count; the spare RAM allocation is unchanged. Invalid values fall back to 4. With
+  `adapt_stage_timing=1`, startup prints the effective cap and `basalt adapt traffic:` reports actual
+  round count, sum of selected caps and successfully enqueued expert payload bytes by direction during decode.
+  These are submitted bytes, not completed bus traffic, and exclude metadata, prompt, peer, KV and final drain.

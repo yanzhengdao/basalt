@@ -39,3 +39,10 @@ publication at fixed windows. This is not a direct port of PolyStrata's upload-a
 QFN has a different staged transfer and landed-word protocol. The independent `adapt_stage_timing=1` diagnostic
 reports host work and exposed join time without new CUDA synchronization. Default behaviour is retained. Source
 inspection and compile-time cap checks only so far; Windows build, greedy comparison and ABBA benchmarks pending.
+
+A/B real coding logs supplied on 2026-11-27: the no-boost arm eliminated reported RAM-place deferrals and
+reduced swaps substantially; the longest comparable-context request ran at 59.7 vs 51.1 tok/s. Different prompts,
+profile history and RAM budgets (25.70 vs 24.64 GiB) prevent a causal speed claim. Add selectable saturation
+multiplier (default 4, experiment 1-3), effective startup cap and submitted payload byte counters. No kernel
+port in this commit: the existing shared IQ path already dispatches AVX-VNNI and hybrid gather selection;
+inspect those paths separately before changing them. Target-machine build and controlled benchmarks pending.
