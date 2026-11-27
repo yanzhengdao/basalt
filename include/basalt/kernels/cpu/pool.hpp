@@ -249,6 +249,8 @@ private:
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+    int avx2_tasks_per_thread_ = kTasksPerThreadAvx2;
+    size_t down_prefetch_limit_ = size_t(-1);
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;

@@ -142,3 +142,13 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   `adapt_stage_timing=1`, startup prints the effective cap and `basalt adapt traffic:` reports actual
   round count, sum of selected caps and successfully enqueued expert payload bytes by direction during decode.
   These are submitted bytes, not completed bus traffic, and exclude metadata, prompt, peer, KV and final drain.
+
+- Flat native CPU expert pool experiments (shared by models using ExpertPool): `cpu_avx2_tasks=6` changes
+  the AVX2 target tasks per worker/host from 8 (valid integer 2..24); `cpu_pool_spin_us=2000` changes
+  the worker park-to-sleep interval from 20000 microseconds (0..20000, applies also to grouped workers);
+  `cpu_down_prefetch_kib=16` caps each flat down-task's speculative weight warming (0 disables it,
+  -1/default unlimited, integer 0..1024). All defaults unchanged. Read once at pool construction; invalid
+  values retain defaults. These affect scheduling/cache warming, not arithmetic or row ownership.
+  Candidate combined arm: 6/2000/16. Run pool_native_test --tuned for serial bitwise parity and
+  pool_native_test --bench --tuned for existing layer benchmark; compare with --bench. Test real decode
+  with the same expert placement and VM load. No speed improvement assumed before measurement.

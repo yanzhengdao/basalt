@@ -46,3 +46,13 @@ profile history and RAM budgets (25.70 vs 24.64 GiB) prevent a causal speed clai
 multiplier (default 4, experiment 1-3), effective startup cap and submitted payload byte counters. No kernel
 port in this commit: the existing shared IQ path already dispatches AVX-VNNI and hybrid gather selection;
 inspect those paths separately before changing them. Target-machine build and controlled benchmarks pending.
+
+## Shared native pool experiments
+
+The flat native pool is used by QFN and Inkling 2 (among other callers). Add independently gated AVX2 task
+count, worker park timeout and down-weight speculative warming cap. The combined candidate uses 6 tasks per
+thread (baseline 8), 2 ms park timeout (baseline 20 ms), and 16 KiB warming cap per waiting down task
+(baseline unlimited). Lower task count can reduce claims but increase tail latency; earlier sleep can increase
+wake latency; less warming can increase down misses. Existing serial parity suite gets a tuned CTest arm.
+No arithmetic/kernel changes. This is an architecture-adapted experiment, not a validated PolyStrata port.
+Source review only; compile, parity and real workload timing pending. Keep adaptive boost fixed when testing.
