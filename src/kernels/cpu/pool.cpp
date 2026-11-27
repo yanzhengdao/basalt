@@ -21,22 +21,6 @@ namespace {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
-
-// The existing partition uses four units for a normal part and one for a tail part.
-// Choose enough parts for ceil(4 * rows / units) <= cap, without creating empty tail parts.
-constexpr int capped_parts(int rows, int parts, int tail, int cap) {
-    if (cap <= 0) return parts;
-    const int64_t need = (4ll * rows + cap - 1) / cap;
-    while (parts < rows) {
-        const int small = tail < parts / 2 ? tail : parts / 2;
-        if (4ll * parts - 3ll * small >= need) break;
-        ++parts;
-    }
-    return parts;
-}
-static_assert(capped_parts(640, 5, 16, 16) == 52);
-static_assert(capped_parts(2560, 3, 16, 32) == 92);
-static_assert(capped_parts(640, 5, 16, 0) == 5);
 }  // namespace
 
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
@@ -126,30 +110,6 @@ void ExpertPool::diag(std::FILE* f) const {
 
 ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
-    // Read experiment gates once, before starting workers. Invalid values retain the existing policy.
-    const double tasks = basalt::core::exp_flag("cpu_avx2_tasks", kTasksPerThreadAvx2);
-    if (tasks >= 2 && tasks <= 24 && std::floor(tasks) == tasks)
-        avx2_tasks_per_thread_ = (int) tasks;
-    const double spin = basalt::core::exp_flag("cpu_pool_spin_us", 20000);
-    if (spin >= 0 && spin <= 20000 && std::floor(spin) == spin)
-        spin_before_sleep_ = std::chrono::microseconds((int) spin);
-    const double prefetch = basalt::core::exp_flag("cpu_down_prefetch_kib", -1);
-    if (prefetch >= 0 && prefetch <= 1024 && std::floor(prefetch) == prefetch)
-        down_prefetch_limit_ = (size_t) prefetch * 1024;
-    const auto row_cap = [](const char* name) {
-        const double v = basalt::core::exp_flag(name, 0);
-        return v >= 4 && v <= 4096 && std::floor(v) == v ? (int) v : 0;
-    };
-    gate_max_rows_ = row_cap("cpu_gate_max_rows");
-    down_max_rows_ = row_cap("cpu_down_max_rows");
-    if (gate_max_rows_ || down_max_rows_)
-        basalt::log::info("basalt cpu pool", "row caps: gate=%d down=%d (0=off; flat AVX2, bounded queue)",
-                          gate_max_rows_, down_max_rows_);
-    if (avx2_tasks_per_thread_ != kTasksPerThreadAvx2 || spin_before_sleep_ != kSpinBeforeSleep ||
-        down_prefetch_limit_ != size_t(-1))
-        basalt::log::info("basalt cpu pool", "experiments: avx2_tasks=%d spin_us=%lld down_prefetch_kib=%lld",
-                          avx2_tasks_per_thread_, (long long) spin_before_sleep_.count(),
-                          down_prefetch_limit_ == size_t(-1) ? -1ll : (long long) (down_prefetch_limit_ / 1024));
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -601,9 +561,6 @@ int ExpertPool::part_row(int part, int parts, int rows) const {
 void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
     // into L2 (a part is tens of KB, more than L1 holds) by a load a cache line, checking every 4 KB whether the wait is
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
-    // Limit speculative cache warming on the flat pool; the real down task still reads every weight.
-    if (n_groups_ == 0) bytes = (std::min)(bytes, down_prefetch_limit_);
-    if (bytes == 0) return;
     uint64_t acc = 0;
     for (size_t o = 0; o < bytes; o += 64) {
         acc += *(const volatile uint64_t*) ((const char*) p + o);
@@ -711,9 +668,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     mjobs_ = jobs;
     nfmt_ = &f;
     const int threads = active_.load(std::memory_order_relaxed) + 1;
-    // Preserve the grouped pool's upstream task sizing; tune the flat AVX2 pool only.
-    const int tpt = cpu_avx512_ok() ? kTasksPerThread :
-                    (n_groups_ > 0 ? kTasksPerThreadAvx2 : avx2_tasks_per_thread_);
+    const int tpt = cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -722,16 +677,6 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
-    if (n_groups_ == 0 && !cpu_avx512_ok() && (gate_max_rows_ || down_max_rows_)) {
-        const int pg = capped_parts((int) f.n_ff, fused_gu_parts_, fused_tail_, gate_max_rows_);
-        const int pd = capped_parts((int) f.n_embd, fused_d_parts_, fused_tail_, down_max_rows_);
-        // The queue packs its task count into 16 bits. Fall back to the original partition
-        // if both requested caps cannot fit; never publish an overflowing experimental batch.
-        if ((int64_t) nb * ((int64_t) pg + pd) <= 0xffff) {
-            fused_gu_parts_ = pg;
-            fused_d_parts_ = pd;
-        }
-    }
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);

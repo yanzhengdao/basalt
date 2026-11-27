@@ -5,18 +5,12 @@
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
-constexpr int adaptive_boost(double value) {
-    return value == 1 ? 1 : value == 2 ? 2 : value == 3 ? 3 : kSatBoost;
+constexpr size_t adaptive_round_cap(size_t base, bool saturated, bool no_boost) {
+    return saturated && !no_boost ? base * (size_t) kSatBoost : base;
 }
-constexpr size_t adaptive_round_cap(size_t base, bool saturated, int boost) {
-    return saturated ? base * (size_t) boost : base;
-}
-static_assert(adaptive_round_cap(24, false, 4) == 24);
-static_assert(adaptive_round_cap(24, true, 1) == 24);
-static_assert(adaptive_round_cap(24, true, 2) == 48);
-static_assert(adaptive_round_cap(24, true, 3) == 72);
-static_assert(adaptive_round_cap(24, true, 4) == 96);
-static_assert(adaptive_boost(-1) == kSatBoost && adaptive_boost(2.5) == kSatBoost);
+static_assert(adaptive_round_cap(24, false, false) == 24);
+static_assert(adaptive_round_cap(24, true, false) == 96);
+static_assert(adaptive_round_cap(24, true, true) == 24);
 
 bool sync_event(cudaEvent_t ev, const char* what) {
     const cudaError_t e = cudaEventSynchronize(ev);
@@ -377,11 +371,8 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     const size_t base = (size_t) o.adapt_swaps;
     // Bound speculative promotion traffic by the configured round size in the opt-in single-GPU experiment.
     // Keep the fixed window publication order; do not decide residency from CUDA event timing.
-    const size_t cap = adaptive_round_cap(base, xq_saturated, xq_boost);
-    if (xq_measure) {
-        ++xq_round_count;
-        xq_cap_total += cap;
-    }
+    const bool no_boost = adapt_fast && o.batch == 0 && basalt::core::exp_flag("adapt_no_boost", 0) != 0;
+    const size_t cap = adaptive_round_cap(base, xq_saturated, no_boost);
     xq_saturated = n_ranked >= base * (size_t) kSatRatio;
     if (swaps.size() > cap) swaps.resize(cap);
     // a round with base share to spare spends it on experts routed about once lately
@@ -422,7 +413,6 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
                              (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
-            if (xq_measure) xq_d2h_bytes.fetch_add(lay.blob_bytes(s.lout), std::memory_order_relaxed);
         }
         if (p2p) peer.hold(s.layer, s.in);
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
@@ -532,7 +522,6 @@ bool QfnRuntime::xq_advance(bool wait) {
                                                         cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess)
                         basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                                      (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
-                    else if (xq_measure) xq_h2d_bytes.fetch_add(lay2.blob_bytes(x.layer), std::memory_order_relaxed);
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
                         cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
                                         adapt_stream) != cudaSuccess)
@@ -651,21 +640,6 @@ int QfnRuntime::init_tiers() {
     xq_saturated = false;   // the last round had at least kSatRatio times --adapt-swaps misses to swap
     xq_swapped = 0;
     xq_noplace = 0;
-    xq_boost = kSatBoost;
-    if (adapt_fast && o.batch == 0 && !peer.valid() && xpeers.empty()) {
-        const double v = basalt::core::exp_flag("adapt_boost", kSatBoost);
-        xq_boost = basalt::core::exp_flag("adapt_no_boost", 0) != 0 ? 1 : adaptive_boost(v);
-        if (v != 1 && v != 2 && v != 3 && v != 4)
-            basalt::log::warn("basalt serve", "adapt_boost must be 1, 2, 3 or 4; using default unless adapt_no_boost is set");
-    }
-    xq_measure = adapt_fast && o.batch == 0 && !peer.valid() && xpeers.empty() &&
-                 basalt::core::exp_flag("adapt_stage_timing", 0) != 0;
-    xq_round_count = xq_cap_total = 0;
-    xq_h2d_bytes.store(0, std::memory_order_relaxed);
-    xq_d2h_bytes.store(0, std::memory_order_relaxed);
-    if (xq_boost != kSatBoost || xq_measure)
-        basalt::log::info("basalt serve", "adaptive saturation boost %d, base %d swaps, cap %zu",
-                          xq_boost, (int) o.adapt_swaps, (size_t) o.adapt_swaps * (size_t) xq_boost);
 
     xq_no = 0;
     xq_words = false;   // the round in flight writes the landed words

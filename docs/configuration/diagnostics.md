@@ -135,27 +135,3 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   reduce bus/CPU memory contention, but can also reduce GPU hit rate and change tier placement and rounding.
   Compare 0 and 1 with the same initial profile/placement, prompt, seed, and system session; check greedy outputs,
   throughput, acceptance and stage timings. Disable diagnostics for final speed comparisons.
-
-- `adapt_boost=1|2|3|4`: saturated-round multiplier for single-GPU, non-batched Flash-Next. Default 4;
-  `adapt_no_boost=1` takes precedence for compatibility with the first experiment. Normal rounds retain
-  the base count; the spare RAM allocation is unchanged. Invalid values fall back to 4. With
-  `adapt_stage_timing=1`, startup prints the effective cap and `basalt adapt traffic:` reports actual
-  round count, sum of selected caps and successfully enqueued expert payload bytes by direction during decode.
-  These are submitted bytes, not completed bus traffic, and exclude metadata, prompt, peer, KV and final drain.
-
-- Flat native CPU expert pool experiments (shared by models using ExpertPool): `cpu_avx2_tasks=6` changes
-  the AVX2 target tasks per worker/host from 8 (valid integer 2..24); `cpu_pool_spin_us=2000` changes
-  the worker park-to-sleep interval from 20000 microseconds (0..20000, applies also to grouped workers);
-  `cpu_down_prefetch_kib=16` caps each flat down-task's speculative weight warming (0 disables it,
-  -1/default unlimited, integer 0..1024). All defaults unchanged. Read once at pool construction; invalid
-  values retain defaults. These affect scheduling/cache warming, not arithmetic or row ownership.
-  Candidate combined arm: 6/2000/16. Run pool_native_test --tuned for serial bitwise parity and
-  pool_native_test --bench --tuned for existing layer benchmark; compare with --bench. Test real decode
-  with the same expert placement and VM load. No speed improvement assumed before measurement.
-
-- `cpu_gate_max_rows=16,cpu_down_max_rows=32`: opt-in independent row caps for flat AVX2 native
-  expert tasks, read once at pool construction. Each accepts 4..4096 integer rows; absent/0/invalid disables
-  that cap. Increase the dynamic part count to meet the cap including quarter-size tail parts. If the
-  resulting batch would exceed the 65535-task queue capacity, retain the original partition for that batch.
-  Grouped pools and AVX-512 retain their original partition. Use with default task target, spin and warming
-  for the first trial; smaller tasks may increase claim traffic. Serial parity arm: pool_native_test --row-caps.

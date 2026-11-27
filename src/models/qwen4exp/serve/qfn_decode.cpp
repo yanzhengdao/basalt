@@ -108,12 +108,6 @@ void QfnRequest::decode_stats_begin() {
     decode_hits0 = runtime_.drive.d.cache_hits;
     swapped0 = runtime_.xq_swapped;
     noplace0 = runtime_.xq_noplace;
-    if (runtime_.xq_measure) {
-        xq_round0 = runtime_.xq_round_count;
-        xq_cap0 = runtime_.xq_cap_total;
-        xq_h2d0 = runtime_.xq_h2d_bytes.load(std::memory_order_relaxed);
-        xq_d2h0 = runtime_.xq_d2h_bytes.load(std::memory_order_relaxed);
-    }
     // the RAM and file tiers of this request (the mmap source; 0 with the arena)
     ram0 = runtime_.src.ram_reads();
     files0 = runtime_.src.file_reads();

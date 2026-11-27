@@ -164,7 +164,6 @@ private:
     int64_t decode_hits0{};
     int64_t swapped0{};
     int64_t noplace0{};
-    uint64_t xq_round0{}, xq_cap0{}, xq_h2d0{}, xq_d2h0{};
     int64_t ram0{};
     int64_t files0{};
     uint64_t file_bytes0{};

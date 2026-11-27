@@ -352,11 +352,6 @@ private:
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
     int64_t xq_noplace{};
-    int xq_boost = kSatBoost;
-    bool xq_measure{};
-    uint64_t xq_round_count{}, xq_cap_total{};
-    // Successfully enqueued expert payload only; no metadata, peer copies or GPU timing.
-    std::atomic<uint64_t> xq_h2d_bytes{0}, xq_d2h_bytes{0};
     // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's
     // followed by a 4-byte copy of the round's number into the layer's word.  The copies' sources are a pinned
     // ring of rounds (every layer's word, then the round's number).

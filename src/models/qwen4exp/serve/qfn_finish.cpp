@@ -54,15 +54,6 @@ Flow QfnRequest::complete_begin() {
             a.main_apply.ms, (unsigned long long) a.main_apply.calls,
             a.ram_commit.ms, (unsigned long long) a.ram_commit.calls);
     }
-    if (adapt_stats.enabled && runtime_.xq_measure && dec_windows > 0) {
-        basalt::log::info("basalt adapt traffic",
-            "boost=%d rounds=%llu selected_cap_total=%llu h2d_bytes=%llu d2h_bytes=%llu",
-            runtime_.xq_boost,
-            (unsigned long long) (runtime_.xq_round_count - xq_round0),
-            (unsigned long long) (runtime_.xq_cap_total - xq_cap0),
-            (unsigned long long) (runtime_.xq_h2d_bytes.load(std::memory_order_relaxed) - xq_h2d0),
-            (unsigned long long) (runtime_.xq_d2h_bytes.load(std::memory_order_relaxed) - xq_d2h0));
-    }
     if (!cpu_stage0.threads.empty()) {
         const auto now = runtime_.pool.stage_snapshot();
         using StageThread = basalt::kernels::cpu::ExpertPool::StageThread;

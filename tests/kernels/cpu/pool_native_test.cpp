@@ -123,24 +123,7 @@ double now_ms() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--bench") bench = true;
-        else if (arg == "--tuned") {
-            auto& exp = basalt::core::diagnostics().exp;
-            exp["cpu_avx2_tasks"] = 6;
-            exp["cpu_pool_spin_us"] = 2000;
-            exp["cpu_down_prefetch_kib"] = 16;
-        } else if (arg == "--row-caps") {
-            auto& exp = basalt::core::diagnostics().exp;
-            exp["cpu_gate_max_rows"] = 16;
-            exp["cpu_down_max_rows"] = 32;
-        } else {
-            std::printf("usage: pool_native_test [--bench] [--tuned] [--row-caps]\n");
-            return 2;
-        }
-    }
+    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
     if (!cpu::cpu_avx2_ok()) {
         std::printf("pool_native_test SKIPPED: this CPU lacks AVX2\n");
         return 0;
