@@ -152,3 +152,10 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   Candidate combined arm: 6/2000/16. Run pool_native_test --tuned for serial bitwise parity and
   pool_native_test --bench --tuned for existing layer benchmark; compare with --bench. Test real decode
   with the same expert placement and VM load. No speed improvement assumed before measurement.
+
+- `cpu_gate_max_rows=16,cpu_down_max_rows=32`: opt-in independent row caps for flat AVX2 native
+  expert tasks, read once at pool construction. Each accepts 4..4096 integer rows; absent/0/invalid disables
+  that cap. Increase the dynamic part count to meet the cap including quarter-size tail parts. If the
+  resulting batch would exceed the 65535-task queue capacity, retain the original partition for that batch.
+  Grouped pools and AVX-512 retain their original partition. Use with default task target, spin and warming
+  for the first trial; smaller tasks may increase claim traffic. Serial parity arm: pool_native_test --row-caps.

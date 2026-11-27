@@ -132,8 +132,12 @@ int main(int argc, char** argv) {
             exp["cpu_avx2_tasks"] = 6;
             exp["cpu_pool_spin_us"] = 2000;
             exp["cpu_down_prefetch_kib"] = 16;
+        } else if (arg == "--row-caps") {
+            auto& exp = basalt::core::diagnostics().exp;
+            exp["cpu_gate_max_rows"] = 16;
+            exp["cpu_down_max_rows"] = 32;
         } else {
-            std::printf("usage: pool_native_test [--bench] [--tuned]\n");
+            std::printf("usage: pool_native_test [--bench] [--tuned] [--row-caps]\n");
             return 2;
         }
     }

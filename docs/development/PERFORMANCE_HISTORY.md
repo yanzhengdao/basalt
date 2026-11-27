@@ -56,3 +56,13 @@ thread (baseline 8), 2 ms park timeout (baseline 20 ms), and 16 KiB warming cap 
 wake latency; less warming can increase down misses. Existing serial parity suite gets a tuned CTest arm.
 No arithmetic/kernel changes. This is an architecture-adapted experiment, not a validated PolyStrata port.
 Source review only; compile, parity and real workload timing pending. Keep adaptive boost fixed when testing.
+
+## Independent flat AVX2 row caps
+
+The combined 6-task/2-ms/16-KiB experiment with boost 2 did not improve the supplied QFN coding run.
+The long-request gate/up cost and host-tail fraction rose relative to the boost-1 run; different prompts,
+context, profile and memory conditions prevent attribution to any one gate. Keep the earlier experiments
+opt-in and add independent gate/up and down row caps (candidate 16/32), preserving the dynamic partition,
+quarter-size tails and 16-bit queue bound. No change to default behavior or kernel arithmetic.
+Test with boost 1 and original pool settings. Source review and compile-time partition checks only;
+target build, parity and performance validation pending.

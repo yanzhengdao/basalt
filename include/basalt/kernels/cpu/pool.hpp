@@ -250,6 +250,7 @@ private:
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     int avx2_tasks_per_thread_ = kTasksPerThreadAvx2;
+    int gate_max_rows_ = 0, down_max_rows_ = 0;
     size_t down_prefetch_limit_ = size_t(-1);
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index
