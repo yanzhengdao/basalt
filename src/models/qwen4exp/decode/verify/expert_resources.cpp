@@ -238,6 +238,11 @@ bool Verifier::dm_init(std::string& err) {
         d->stage_min = 1;
         while (d->stage_min < kDmCap && kt[(size_t) d->stage_min] == 0) ++d->stage_min;
     }
+    // Load the sparse primary-card table update before any adaptive uploads can be queued.
+    if (d->pdev < 0 && d->xp.empty() && !dec_moe_residency_put(DmResidencyPut{}, cs_)) {
+        err = "verify: primary residency table kernel preload";
+        return false;
+    }
     std::string served;
     if (d->pdev >= 0) {
         served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";

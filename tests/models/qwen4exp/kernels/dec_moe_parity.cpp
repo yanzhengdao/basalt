@@ -560,6 +560,45 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::strcmp(argv[1], "--residency-table") == 0) {
+        using namespace basalt::kernels;
+        constexpr int n = 1024;
+        int32_t* res = nullptr;
+        unsigned long long* ptr = nullptr;
+        cudaStream_t stream = nullptr;
+        bool ok = cudaMalloc((void**) &res, n * sizeof(*res)) == cudaSuccess &&
+                  cudaMalloc((void**) &ptr, n * sizeof(*ptr)) == cudaSuccess &&
+                  cudaStreamCreate(&stream) == cudaSuccess;
+        std::vector<int32_t> slots(n, -1), got_slots(n);
+        std::vector<unsigned long long> addresses(n, 0), got_addresses(n);
+        if (ok) ok = cudaMemsetAsync(res, 0xff, n * sizeof(*res), stream) == cudaSuccess &&
+                     cudaMemsetAsync(ptr, 0, n * sizeof(*ptr), stream) == cudaSuccess &&
+                     dec_moe_residency_put(DmResidencyPut{}, stream);
+        for (int round = 0; ok && round < 3; ++round) {
+            DmResidencyPut put;
+            put.res = res;
+            put.ptr = ptr;
+            put.n = round == 0 ? kDmResidencyPutMax : 24;
+            for (int j = 0; j < put.n; ++j) {
+                const int i = 7 * j;
+                put.idx[j] = i;
+                put.slot[j] = round == 1 ? -1 : j + 11;
+                put.addr[j] = put.slot[j] < 0 ? 0ull : (0x123456780000ull + 4096ull * j);
+                slots[i] = put.slot[j];
+                addresses[i] = put.addr[j];
+            }
+            ok = dec_moe_residency_put(put, stream);
+        }
+        if (ok) ok = cudaStreamSynchronize(stream) == cudaSuccess &&
+                     cudaMemcpy(got_slots.data(), res, n * sizeof(*res), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     cudaMemcpy(got_addresses.data(), ptr, n * sizeof(*ptr), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     got_slots == slots && got_addresses == addresses;
+        if (stream) cudaStreamDestroy(stream);
+        if (res) cudaFree(res);
+        if (ptr) cudaFree(ptr);
+        std::printf("primary sparse residency: %s\n", ok ? "bitwise OK" : "FAIL");
+        return ok ? 0 : 1;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");

@@ -52,3 +52,7 @@ payload completion barrier, batch distinct table writes in compute kernels with 
 Basalt already has mapped grouping tables, fused Inkling projections, decode split scratch and shared
 merge, and prompt arena lending. Peer-only work excluded for a single card; PolyStrata FDEC is a different
 attention implementation. No claim of end-to-end improvement until target compilation, parity and tests.
+
+## Primary-card decode metadata publication
+
+The first port c6d6bbc was retained as a separate observed-performance baseline (one coding task, not a controlled A/B). Extend the existing peer sparse-table publication technique and PolyStrata 034399e's copy-engine avoidance to QFN's primary-card device-planned decode. For up to 128 changed slots, publish residency and pointer entries together in one compute-stream kernel; no contiguous span uploads for sparse changes. First load, dense changes, and peer configurations retain the old path. Preload the kernel during initialization. Fixed adaptive publication and landed-word ordering remain unchanged. Added synthetic exact table comparison covering sparse insertions, removals, untouched entries and repeated updates. No CPU changes, no config experiments. Target build and benchmark pending. QSA and Inkling attention already use distinct split/merge mechanisms; no unverified FDEC kernel transplant.
