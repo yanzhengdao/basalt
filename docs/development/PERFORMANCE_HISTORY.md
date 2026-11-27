@@ -9,7 +9,10 @@ long contexts, and VM resource contention matter more than peak tokens/s. This i
 |---|---|---|---|---|
 | 2026-11-27 | `9b76276db930685cdbb71bd4e4ad60385bd5594f` | Unmodified fork baseline, Basalt 0.5.7 | User reports good speed; no controlled numerical baseline supplied | Reference; retain |
 | 2026-11-27 | `d0dd368116d20c6c29b2d8e1458cd040f8bf5066` | Solo decode window telemetry, `decode_window_tokens=256`; later `decode-timing` and sampling settings | User reports slightly lower speed and reduced fluctuations, then some recovery but not as fast as original; settings and system state not controlled | Qualitative only; not a verified regression or gain |
-| 2026-11-27 | CPU stage timing commit (this change) | `cpu_stage_timing=1`, per-thread native task timing; no intentional scheduling changes | Pending Windows build, parity tests and real coding logs | Diagnostic, off by default |
+| 2026-11-27 | `490d965f861cde05c679533a386dc2429413d164` | `cpu_stage_timing=1`, per-thread native task timing; no intentional scheduling changes | Pending Windows build, parity tests and real coding logs | Diagnostic, off by default |
+| 2026-11-27 | Upstream merge (this change), upstream `d0f35a8fe93cdb03b06fa1c14885037577fe37ba` | 21 official commits since original baseline: reply continuation / thinking budget reuse, NVFP4 AVX-VNNI, MXFP4 and L3 warming, changed down prefetch, batch FP16 KV, ERNIE model | Pending Windows build and real workload tests; no measured speed claim | New upstream baseline; preserve `490d965f861cde05c679533a386dc2429413d164` for comparisons |
+
+The official main branch is a pure upstream mirror. The merge preserves the official grouped pool and new prefetch path; our stage timing deliberately excludes grouped pools (Windows group pinning is unsupported upstream). No new PCIe experiment in this merge.
 
 Best known **measured** performance revision: not established. No performance milestone tag yet.
 

@@ -118,4 +118,6 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   Row counts are multiplied by each expert's token count; `quant_tasks` counts expert intermediates, not tokens.
   Worker min/max counts cover all allocated workers, including inactive ones, and exclude host and quant sub-tasks.
   This does not measure time parked, input activation quantization, other CPU kernels, or hardware utilization.
+  The diagnostic reports only the flat native pool (grouped L3 execution is not instrumented). A grouped pool
+  returns no stage snapshot; it retains its upstream scheduling and counters.
   Clock reads can perturb small tasks; disable for throughput A/B comparisons. No kernel, routing or task sizing changes.
