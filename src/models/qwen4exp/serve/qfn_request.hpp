@@ -155,6 +155,7 @@ private:
         int64_t misses, entries, hits, pcie, peer;
     };
     DecSnap ds0{};
+    basalt::kernels::cpu::ExpertPool::StageSnapshot cpu_stage0{};
     double dt_run{};
     double dt_commit{};
     double dt_draft{};

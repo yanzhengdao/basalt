@@ -105,3 +105,17 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
   model's existing counters, including speculative work, not per-token hit rates. The experiment adds no CUDA events,
   synchronization or routing changes; logging overhead means it should be disabled for final A/B measurements.
   Intervals on failed requests may be incomplete; this is not a GPU execution-time profiler.
+
+- `cpu_stage_timing=1`: opt-in native CPU expert task timing. Combine experiment keys in one string, e.g.
+  `"exp": "decode_window_tokens=256,cpu_stage_timing=1"`. The pool allocates cache-line-aligned per-thread counters
+  at construction only when enabled. The Flash-Next solo request reports `basalt cpu stages:` at completion, using
+  differences of snapshots taken after prefill and after decode. Batch admissions and PPL are excluded from reports.
+  The timed path measures elapsed wall time inside each task (including OS descheduling), summed across the host
+  and workers; `gu_thread_ms` includes SwiGLU, `quant_thread_ms` intermediate quantization, `down_thread_ms` the
+  down projection, and `ready_thread_ms` the down task's prefetch and wait for quantization. These overlap across
+  threads and must not be added as request wall time. `batch_wall_ms` sums existing native batch elapsed times,
+  including async overlap; `host_tail_ms` measures wait_done after the host's own drain. Neither is GPU idle time.
+  Row counts are multiplied by each expert's token count; `quant_tasks` counts expert intermediates, not tokens.
+  Worker min/max counts cover all allocated workers, including inactive ones, and exclude host and quant sub-tasks.
+  This does not measure time parked, input activation quantization, other CPU kernels, or hardware utilization.
+  Clock reads can perturb small tasks; disable for throughput A/B comparisons. No kernel, routing or task sizing changes.

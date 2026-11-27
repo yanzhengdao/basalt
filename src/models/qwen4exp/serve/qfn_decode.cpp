@@ -79,6 +79,9 @@ void QfnRequest::decode_stats_begin() {
     dec_timing = basalt::core::diagnostics().decode_timing;
 
     ds0 = dec_snap();
+    // Only attribute the shared pool's counters to a solo request; exclude batch admissions and quality scoring.
+    if (runtime_.pool.stage_timing_enabled() && runtime_.o.batch == 0 && !in_slot && ppl == nullptr)
+        cpu_stage0 = runtime_.pool.stage_snapshot();
     dt_run = 0;
     dt_commit = 0;
     dt_draft = 0;

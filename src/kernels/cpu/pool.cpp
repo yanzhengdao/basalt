@@ -1,6 +1,7 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -118,6 +119,8 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    if (basalt::core::exp_flag("cpu_stage_timing") == 1.0)
+        stage_threads_.reset(new StageThread[(size_t) n_ + 1]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -281,6 +284,83 @@ void ExpertPool::wait_ready(int e) {
     }
 }
 
+namespace {
+uint64_t elapsed_ns(std::chrono::steady_clock::time_point t0) {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+}
+}  // namespace
+
+template <bool Timed>
+void ExpertPool::native_task(int id, int i) {
+    [[maybe_unused]] StageThread* stats = nullptr;
+    if constexpr (Timed) stats = &stage_threads_[(size_t) (id < 0 ? n_ : id)];
+    [[maybe_unused]] const auto elapsed = elapsed_ns;
+    // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
+    const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
+    if (i < n * pg) {
+        const int e = i / pg, part = i % pg;
+        const int r0 = part_row(part, pg, (int) nfmt_->n_ff), r1 = part_row(part + 1, pg, (int) nfmt_->n_ff);
+        if constexpr (Timed) {
+            const auto t0 = std::chrono::steady_clock::now();
+            native_gu_range(e, r0, r1);
+            stats->gu_ns += elapsed(t0);
+            ++stats->gu_tasks;
+            stats->gu_token_rows += (uint64_t) (r1 - r0) * (uint64_t) mjobs_[e].nt;
+        } else native_gu_range(e, r0, r1);
+        FusedExpert& fe = fused_[(size_t) e];
+        if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if constexpr (Timed) {
+                const auto t0 = std::chrono::steady_clock::now();
+                native_quantize(e);
+                stats->quant_ns += elapsed(t0);
+                ++stats->quant_tasks;
+            } else native_quantize(e);
+            fe.ready.store(1, std::memory_order_release);
+        }
+    } else {
+        const int k = i - n * pg, e = k / pd, part = k % pd;
+        const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
+        // every gate/up task is claimed before any down task, so this waits only for tasks already running;
+        // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
+        if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+            std::chrono::steady_clock::time_point t0{};
+            if constexpr (Timed) t0 = std::chrono::steady_clock::now();
+            prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
+                                 (size_t) (r1 - r0) * nfmt_->d_row);
+            if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+            if constexpr (Timed) {
+                stats->ready_ns += elapsed(t0);
+                ++stats->ready_tasks;
+            }
+        }
+        if constexpr (Timed) {
+            const auto t0 = std::chrono::steady_clock::now();
+            native_down_range(e, r0, r1);
+            stats->down_ns += elapsed(t0);
+            ++stats->down_tasks;
+            stats->down_token_rows += (uint64_t) (r1 - r0) * (uint64_t) mjobs_[e].nt;
+        } else native_down_range(e, r0, r1);
+    }
+}
+
+ExpertPool::StageSnapshot ExpertPool::stage_snapshot() const {
+    StageSnapshot s;
+    if (!stage_threads_) return s;
+    s.threads.assign(stage_threads_.get(), stage_threads_.get() + n_ + 1);
+    s.batches = stage_batches_;
+    s.host_wait_ns = stage_host_wait_ns_;
+    s.batch_ms = stage_batch_ms_;
+    return s;
+}
+
+void ExpertPool::wait_native_done(int n) {
+    if (!stage_threads_) { wait_done(n); return; }
+    const auto t0 = std::chrono::steady_clock::now();
+    wait_done(n);
+    stage_host_wait_ns_ += elapsed_ns(t0);
+}
+
 void ExpertPool::drain(int id, uint32_t epoch) {
     (void) id;
     for (;;) {
@@ -292,28 +372,8 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
         } else {
-            // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
-            const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
-            if ((int) i < n * pg) {
-                const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
-                FusedExpert& fe = fused_[(size_t) e];
-                if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    native_quantize(e);
-                    fe.ready.store(1, std::memory_order_release);
-                }
-            } else {
-                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
-                const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
-                // every gate/up task is claimed before any down task, so this waits only for tasks already running;
-                // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
-                if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
-                                         (size_t) (r1 - r0) * nfmt_->d_row);
-                    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
-                }
-                native_down_range(e, r0, r1);
-            }
+            if (stage_threads_) native_task<true>(id, (int) i);
+            else native_task<false>(id, (int) i);
         }
         done_.fetch_add(1, std::memory_order_release);
     }
@@ -425,7 +485,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
-    wait_done(n_tasks);
+    if (mode == 8) wait_native_done(n_tasks); else wait_done(n_tasks);
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
@@ -470,10 +530,11 @@ void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ <= 0) return;
     drain(-1, pend_epoch_);
-    wait_done(pend_tasks_);
+    wait_native_done(pend_tasks_);
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
+    if (stage_threads_) { ++stage_batches_; stage_batch_ms_ += ms; }
     ms_multi_gu += ms * pend_gu_share_;
     ms_multi_down += ms * (1.0 - pend_gu_share_);
     multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
@@ -491,6 +552,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
         // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+        if (stage_threads_) { ++stage_batches_; stage_batch_ms_ += ms; }
         ms_multi_gu += ms * gu_share;
         ms_multi_down += ms * (1.0 - gu_share);
     }

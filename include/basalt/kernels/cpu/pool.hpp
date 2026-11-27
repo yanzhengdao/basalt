@@ -121,6 +121,22 @@ public:
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
 
+    /// Opt-in elapsed time summed across executing threads, not CPU cycles or non-overlapping wall time.
+    /// Each slot has one writer; the caller reads only between completed native batches.
+    struct alignas(64) StageThread {
+        uint64_t gu_ns = 0, quant_ns = 0, down_ns = 0, ready_ns = 0;
+        uint64_t gu_tasks = 0, quant_tasks = 0, down_tasks = 0, ready_tasks = 0;
+        uint64_t gu_token_rows = 0, down_token_rows = 0;
+    };
+    struct StageSnapshot {
+        std::vector<StageThread> threads;   // worker slots, then the host slot
+        uint64_t batches = 0, host_wait_ns = 0;
+        double batch_ms = 0;
+    };
+    bool stage_timing_enabled() const { return stage_threads_ != nullptr; }
+    /// No native batch may be in flight. The existing done_ release/acquire publishes each slot's writes.
+    StageSnapshot stage_snapshot() const;
+
     /// Total `_mm_pause` iterations spent waiting are not counted - see the note on the
     /// atomics below.  Counting needs a LOCKED read-modify-write in the park loop, which would add to the
     /// contention being measured.
@@ -145,6 +161,8 @@ public:
 private:
     void worker(int id);
     void drain(int id, uint32_t epoch);
+    template <bool Timed> void native_task(int id, int i);
+    void wait_native_done(int n);
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
@@ -231,6 +249,9 @@ private:
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
+    std::unique_ptr<StageThread[]> stage_threads_;   // immutable after construction; absent on the default path
+    uint64_t stage_batches_ = 0, stage_host_wait_ns_ = 0;
+    double stage_batch_ms_ = 0;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };

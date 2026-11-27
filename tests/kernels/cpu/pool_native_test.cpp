@@ -14,6 +14,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/core/diag.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -157,7 +158,10 @@ int main(int argc, char** argv) {
 
     const int hw = (int) std::thread::hardware_concurrency();
     const int W = std::max(3, std::min(15, hw - 1));
+    // Keep --bench on the normal path; the parity suite exercises the instrumented path too.
+    if (!bench) basalt::core::diagnostics().exp["cpu_stage_timing"] = 1;
     cpu::ExpertPool pool(W);
+    basalt::core::diagnostics().exp.erase("cpu_stage_timing");
     const float kSentinel = -1.2345e30f;
     const int ns[] = {1, 2, 3, 7, 15, 16, 33, 64, 96, 97, 130};
     int checked = 0, bad = 0;
@@ -186,7 +190,37 @@ int main(int argc, char** argv) {
             for (int k : {W, 1, 2, std::max(1, W / 2), W, W}) {
                 pool.set_active_workers(k);
                 for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
-                pool.run_split_multi_native(fm.f, jobs.data(), n);
+                const auto before = pool.stage_snapshot();
+                // Exercise both entry points, including the start path's oversized-batch fallback.
+                if (checked % 2 == 0) {
+                    pool.start_split_multi_native(fm.f, jobs.data(), n);
+                    pool.finish_split_multi_native();
+                } else pool.run_split_multi_native(fm.f, jobs.data(), n);
+                const auto after = pool.stage_snapshot();
+                if (!bench) {
+                    uint64_t quant = 0, gu_rows = 0, down_rows = 0, gu_tasks = 0, down_tasks = 0;
+                    for (size_t j = 0; j < after.threads.size(); ++j) {
+                        const auto& a = after.threads[j];
+                        const auto& b = before.threads[j];
+                        quant += a.quant_tasks - b.quant_tasks;
+                        gu_rows += a.gu_token_rows - b.gu_token_rows;
+                        down_rows += a.down_token_rows - b.down_token_rows;
+                        gu_tasks += a.gu_tasks - b.gu_tasks;
+                        down_tasks += a.down_tasks - b.down_tasks;
+                    }
+                    uint64_t tokens = 0;
+                    for (int nt : nts) tokens += (uint64_t) nt;
+                    if (after.threads.size() != (size_t) W + 1 || quant != (uint64_t) n ||
+                        gu_rows != tokens * (uint64_t) fm.f.n_ff || down_rows != tokens * (uint64_t) fm.f.n_embd ||
+                        gu_tasks < (uint64_t) n || down_tasks < (uint64_t) n ||
+                        after.batches - before.batches != (uint64_t) ((n + cpu::ExpertPool::kMaxSplitMulti - 1) / cpu::ExpertPool::kMaxSplitMulti)) {
+                        std::printf("STAGE COUNT MISMATCH: %d experts, %d active workers\n", n, k);
+                        ++bad;
+                    }
+                } else if (!after.threads.empty()) {
+                    std::printf("STAGE TIMING unexpectedly enabled in benchmark\n");
+                    ++bad;
+                }
                 ++checked;
                 bool ok = true;
                 for (int e = 0; e < n && ok; ++e)

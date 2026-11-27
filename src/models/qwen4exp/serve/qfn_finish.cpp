@@ -34,6 +34,49 @@ Flow QfnRequest::complete_begin() {
         const std::string pr = runtime_.ver.profile_report();
         if (!pr.empty()) basalt::log::raw("basalt decode GPU stages (ms/window):%s\n", pr.c_str());
     }
+    if (!cpu_stage0.threads.empty()) {
+        const auto now = runtime_.pool.stage_snapshot();
+        using StageThread = basalt::kernels::cpu::ExpertPool::StageThread;
+        StageThread sum{};
+        uint64_t host_tasks = 0, worker_min = 0, worker_max = 0;
+        for (size_t i = 0; i < now.threads.size(); ++i) {
+            const StageThread& a = now.threads[i];
+            const StageThread& b = cpu_stage0.threads[i];
+            sum.gu_ns += a.gu_ns - b.gu_ns;
+            sum.quant_ns += a.quant_ns - b.quant_ns;
+            sum.down_ns += a.down_ns - b.down_ns;
+            sum.ready_ns += a.ready_ns - b.ready_ns;
+            sum.gu_tasks += a.gu_tasks - b.gu_tasks;
+            sum.quant_tasks += a.quant_tasks - b.quant_tasks;
+            sum.down_tasks += a.down_tasks - b.down_tasks;
+            sum.ready_tasks += a.ready_tasks - b.ready_tasks;
+            sum.gu_token_rows += a.gu_token_rows - b.gu_token_rows;
+            sum.down_token_rows += a.down_token_rows - b.down_token_rows;
+            const uint64_t tasks = (a.gu_tasks - b.gu_tasks) + (a.down_tasks - b.down_tasks);
+            if (i + 1 == now.threads.size()) host_tasks = tasks;
+            else {
+                worker_min = i == 0 ? tasks : (std::min)(worker_min, tasks);
+                worker_max = (std::max)(worker_max, tasks);
+            }
+        }
+        const uint64_t batches = now.batches - cpu_stage0.batches;
+        if (batches > 0) {
+            basalt::log::info("basalt cpu stages",
+                "batches=%llu batch_wall_ms=%.3f host_tail_ms=%.3f gu_thread_ms=%.3f quant_thread_ms=%.3f "
+                "down_thread_ms=%.3f ready_thread_ms=%.3f gu_tasks=%llu quant_tasks=%llu down_tasks=%llu "
+                "ready_tasks=%llu gu_token_rows=%llu down_token_rows=%llu host_tasks=%llu worker_tasks_min=%llu "
+                "worker_tasks_max=%llu workers=%d active_workers=%d",
+                (unsigned long long) batches, now.batch_ms - cpu_stage0.batch_ms,
+                (double) (now.host_wait_ns - cpu_stage0.host_wait_ns) / 1e6,
+                (double) sum.gu_ns / 1e6, (double) sum.quant_ns / 1e6, (double) sum.down_ns / 1e6,
+                (double) sum.ready_ns / 1e6, (unsigned long long) sum.gu_tasks,
+                (unsigned long long) sum.quant_tasks, (unsigned long long) sum.down_tasks,
+                (unsigned long long) sum.ready_tasks, (unsigned long long) sum.gu_token_rows,
+                (unsigned long long) sum.down_token_rows, (unsigned long long) host_tasks,
+                (unsigned long long) worker_min, (unsigned long long) worker_max,
+                runtime_.pool.workers(), runtime_.pool.active_workers());
+        }
+    }
     return Flow::proceed;
 }
 
