@@ -20,6 +20,14 @@ using namespace detail;
 // what was copied ahead never changes what is computed or in which order.
 void Prefill::Run::Chunk::copy_ahead(int64_t L) {
     if (ahead_n <= 0 || L >= LE || m.guess_layer != L) return;
+    const int b = (int) (L & 1);
+    std::vector<int32_t>& slot_of = m.ahead_slot[b];
+    // Invalidate the old parity's guesses even when this layer skips the optional uploads.
+    m.ahead_layer[b] = -1;
+    std::fill(slot_of.begin(), slot_of.end(), -1);
+    // Do not queue guesses behind outstanding mandatory expert copies or older guesses.
+    // A miss will be staged by the normal expert walk, with its existing event dependencies.
+    if (cudaStreamQuery(m.copy) != cudaSuccess) return;
     // a layer whose K/V streams from the host uploads it on the compute stream: no copies ahead of it
     if (core::is_qsa_layer(g, L)) {
         int64_t qi = 0;
@@ -40,9 +48,7 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
         want.emplace_back(-c, e);
     }
     std::sort(want.begin(), want.end());
-    const int b = (int) (L & 1);
-    std::vector<int32_t>& slot_of = m.ahead_slot[b];
-    std::fill(slot_of.begin(), slot_of.end(), -1);
+    if (want.empty()) return;
     m.ahead_layer[b] = L;
     cudaEventRecord(m.ahead_ev, m.cs);
     cudaStreamWaitEvent(m.copy, m.ahead_ev, 0);

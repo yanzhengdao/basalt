@@ -306,6 +306,20 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     check_launch("copy_from_mapped");
 }
 
+namespace {
+__global__ void write_u64_table_kernel(U64TableWrites writes) {
+    const int i = threadIdx.x;
+    if (i < writes.count) *writes.dst[i] = writes.value[i];
+}
+}  // namespace
+
+bool write_u64_table(const U64TableWrites& writes, void* stream) {
+    if (writes.count == 0) return true;
+    if (writes.count < 0 || writes.count > U64TableWrites::capacity) return false;
+    write_u64_table_kernel<<<1, U64TableWrites::capacity, 0, (cudaStream_t) stream>>>(writes);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
                                         float* w_out, uint32_t* seq) {

@@ -535,6 +535,41 @@ int main(int argc, char** argv) {
         cudaFreeHost(h0); cudaFreeHost(h1); cudaFreeHost(h2);
     }
 
+    // Expert-address publication: compare against individual H2D writes, including untouched entries,
+    // across two full batches and a partial batch on the same stream.
+    {
+        constexpr int n = 161;
+        unsigned long long *a = nullptr, *b = nullptr;
+        check(cudaMalloc(&a, n * sizeof(*a)), "table a");
+        check(cudaMalloc(&b, n * sizeof(*b)), "table b");
+        cudaStream_t st = nullptr;
+        check(cudaStreamCreate(&st), "table stream");
+        check(cudaMemsetAsync(a, 0x5a, n * sizeof(*a), st), "table a clear");
+        check(cudaMemsetAsync(b, 0x5a, n * sizeof(*b), st), "table b clear");
+        std::vector<unsigned long long> values(n), got(n), ref(n);
+        std::mt19937_64 rng(421);
+        basalt::kernels::U64TableWrites writes;
+        for (int i = 0; i < n; ++i) {
+            if (i % 7 == 0) continue;
+            values[i] = rng();
+            check(cudaMemcpyAsync(a + i, &values[i], sizeof(values[i]), cudaMemcpyHostToDevice, st), "table reference");
+            const int j = writes.count++;
+            writes.dst[j] = b + i;
+            writes.value[j] = values[i];
+            if (writes.count == basalt::kernels::U64TableWrites::capacity) {
+                if (!basalt::kernels::write_u64_table(writes, st)) ++bad;
+                writes.count = 0;
+            }
+        }
+        if (!basalt::kernels::write_u64_table(writes, st)) ++bad;
+        check(cudaStreamSynchronize(st), "table writes");
+        check(cudaMemcpy(ref.data(), a, n * sizeof(*a), cudaMemcpyDeviceToHost), "table reference read");
+        check(cudaMemcpy(got.data(), b, n * sizeof(*b), cudaMemcpyDeviceToHost), "table kernel read");
+        if (got != ref) ++bad;
+        cudaStreamDestroy(st);
+        cudaFree(a); cudaFree(b);
+    }
+
     std::printf("\nelementwise: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("elementwise_parity OK\n");

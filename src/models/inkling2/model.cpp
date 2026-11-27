@@ -13,6 +13,7 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
@@ -129,7 +130,6 @@ InklingModel::~InklingModel() {
         core::vmm::unmap_only(loan_stage_, loan_stage_bytes_);
         core::vmm::release_range(loan_stage_, loan_stage_bytes_);
     }
-    if (loan_addr_) cudaFreeHost(loan_addr_);
     for (const Range& r : ranges_) {
         if (r.handle) core::vmm::unmap(r.va, r.own, r.handle);
         core::vmm::unmap_only(r.va + r.own, r.bytes - r.own);
@@ -1304,18 +1304,11 @@ bool InklingModel::loan_ready() {
     if (loan_state_ != 0) return loan_state_ > 0;
     if (!elastic_ || sessions() != 1 || cards() != 1 || !loan_arena_ || spill_order_.empty() || !core::vmm::supported()) return false;
     loan_state_ = -1;
-    if (cudaHostAlloc((void**) &loan_addr_, spill_order_.size() * sizeof(unsigned long long), cudaHostAllocPortable) != cudaSuccess) {
-        cudaGetLastError();
-        loan_addr_ = nullptr;
-        return false;
-    }
     cudaStream_t copy = nullptr;
     cudaEvent_t uploaded = nullptr;
     if (cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming) != cudaSuccess) {
         if (copy) cudaStreamDestroy(copy);
-        cudaFreeHost(loan_addr_);
-        loan_addr_ = nullptr;
         cudaGetLastError();
         return false;
     }
@@ -1403,18 +1396,31 @@ bool InklingModel::publish_loan(void* stream, int64_t at) {
     loan_inflight_ = false;
     const int64_t before = card_copies();
     const size_t ne = geo().n_expert;
+    // The addresses travel as kernel arguments, not separate H2D copy-engine operations.
+    // Publish at the same fixed token boundary, after all expert payloads have arrived.
+    basalt::kernels::U64TableWrites writes;
+    for (const auto& [pair, ptr] : loan_plan_) {
+        if (copy_[pair]) continue;
+        const int i = writes.count++;
+        writes.dst[i] = layers_[pair / ne].blob_table + pair % ne;
+        writes.value[i] = (unsigned long long) ptr;
+        if (writes.count == basalt::kernels::U64TableWrites::capacity) {
+            if (!basalt::kernels::write_u64_table(writes, stream)) {
+                wedge();
+                log_copy_change("prompt loan failed", before);
+                return false;
+            }
+            writes.count = 0;
+        }
+    }
+    if (!basalt::kernels::write_u64_table(writes, stream)) {
+        wedge();
+        log_copy_change("prompt loan failed", before);
+        return false;
+    }
     for (const auto& [pair, ptr] : loan_plan_) {
         if (copy_[pair]) continue;   // a paid copy came after the plan: its place stays unused
-        const size_t l = pair / ne, e = pair % ne;
-        auto& addr = loan_addr_[loan_list_.size()];
-        addr = (unsigned long long) ptr;
-        // every reader of the tables runs on the decode stream or forks from it
-        if (cudaMemcpyAsync(layers_[l].blob_table + e, &addr, sizeof(addr), cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream) != cudaSuccess) {
-            wedge();
-            log_copy_change("prompt loan failed", before);
-            return false;
-        }
+        const size_t l = pair / ne;
         copy_[pair] = ptr;
         loan_flag_[pair] = 1;
         loan_list_.push_back(pair);

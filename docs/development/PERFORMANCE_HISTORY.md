@@ -39,3 +39,16 @@ publication at fixed windows. This is not a direct port of PolyStrata's upload-a
 QFN has a different staged transfer and landed-word protocol. The independent `adapt_stage_timing=1` diagnostic
 reports host work and exposed join time without new CUDA synchronization. Default behaviour is retained. Source
 inspection and compile-time cap checks only so far; Windows build, greedy comparison and ABBA benchmarks pending.
+
+## PolyStrata data-path ports
+
+Restore the tested boost-1 tree before porting; no CPU pool experiments. Adapt upstream 5d25761's
+upload backpressure to QFN optional prefill guesses: skip if the shared copy stream has outstanding
+work, invalidate old parity maps, retain ordinary staging and all existing ordering. This is prefill,
+not PolyStrata's decode path; the source benchmark does not predict a Basalt gain. Adapt upstream
+034399e's metadata copy-engine avoidance to Inkling prompt-loan address publication: after its existing
+payload completion barrier, batch distinct table writes in compute kernels with by-value arguments,
+64 entries per launch; remove the pinned address staging array. Keep fixed publication boundary.
+Basalt already has mapped grouping tables, fused Inkling projections, decode split scratch and shared
+merge, and prompt arena lending. Peer-only work excluded for a single card; PolyStrata FDEC is a different
+attention implementation. No claim of end-to-end improvement until target compilation, parity and tests.

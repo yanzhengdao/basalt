@@ -102,6 +102,15 @@ void signal_flag(uint32_t* flag, uint32_t value, void* stream);
 /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
 /// operation, which is submitted separately and costs a flush per node).
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
+/// Publish scattered 64-bit table entries on the compute stream, without copy-engine work.
+/// Destinations must be distinct within a batch. The small payload is passed by value.
+struct U64TableWrites {
+    static constexpr int capacity = 64;
+    unsigned long long* dst[capacity]{};
+    unsigned long long value[capacity]{};
+    int count = 0;
+};
+bool write_u64_table(const U64TableWrites& writes, void* stream);
 /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).  With

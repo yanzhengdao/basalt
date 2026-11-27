@@ -332,7 +332,6 @@ private:
     uint64_t loan_arena_bytes_ = 0;
     uint8_t* loan_stage_ = nullptr;   ///< the shared staging's second address range
     uint64_t loan_stage_bytes_ = 0;
-    unsigned long long* loan_addr_ = nullptr;   ///< pinned: the table entries a loan writes
     std::vector<uint8_t> loan_flag_;
     std::vector<size_t> loan_list_;
     int loan_state_ = 0;              ///< 0: not set up, 1: ready, -1: not available
