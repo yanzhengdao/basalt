@@ -22,6 +22,7 @@
 #include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -493,9 +494,18 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
 // Targeted same-process comparison: distinct activations, same raw bytes, ABBA ordering.
 // Each streaming pass visits an arena larger than the target CPU's LLC. Only a
 // passing bitwise comparison is timed; no model load or GPU is needed.
+// CPUID snapshots only: these cannot prove absence of migration mid-pass.
+unsigned qfn_core_type() {
+    unsigned r[4]{};
+    basalt::platform::cpuid(0, 0, r);
+    if (r[0] < 0x1a) return 0;
+    basalt::platform::cpuid(0x1a, 0, r);
+    return r[0] >> 24;
+}
+
 int qfn_iq_compare(bool vnni) {
     int bad = 0;
-    constexpr int rows = 128;
+    constexpr int rows = 128, modes = 7, rounds = 4;
     for (int type : {22, 18, 21}) {
         cpu::NativeFmt f;
         std::string err;
@@ -504,67 +514,95 @@ int qfn_iq_compare(bool vnni) {
         const int experts = (int) ((96ull << 20) / bytes) + 1;
         std::vector<uint8_t> arena(bytes * (size_t) experts);
         fill(arena, type, 1729 + type, 0);
-        // fill() resets each quant block's scale; all expert boundaries are block aligned.
         std::vector<std::vector<uint8_t>> act(2, std::vector<uint8_t>(cpu::kNativeActBytes));
         std::vector<float> x(H);
         const void* ap[2] = {act[0].data(), act[1].data()};
         float out0[2][FF], out1[2][FF];
         float* a[2] = {out0[0], out0[1]}, *b[2] = {out1[0], out1[1]};
-        for (int t = 0; t < 2; ++t) {
-            for (int i = 0; i < H; ++i) x[i] = (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
-            cpu::native_quant_act(f, x.data(), act[t].data());
-        }
+        auto fn_for = [&](int v) { return v ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_base; };
         for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-            auto fn = v ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_base;
-            for (int nt : {1, 2}) {
-                // Parity over full rows and offset ranges with random and extreme codes.
-                bool equal = true;
-                for (int extreme : {0, 1}) {
-                    std::vector<uint8_t> fixture(bytes);
-                    fill(fixture, type, 619 + type, extreme);
-                    for (int begin : {0, 13}) {
-                        fn(0, type, fixture.data(), f.gu_row, f.up_off, H, ap, nt, a, begin, FF);
-                        fn(2, type, fixture.data(), f.gu_row, f.up_off, H, ap, nt, b, begin, FF);
-                        for (int t = 0; t < nt; ++t)
-                            equal &= std::memcmp(a[t] + begin, b[t] + begin, (size_t) (FF - begin) * sizeof(float)) == 0;
-                    }
+            auto fn = fn_for(v);
+            for (int extreme : {0, 1, 2}) {
+                std::vector<uint8_t> fixture(bytes);
+                fill(fixture, type, 619 + type, extreme == 1 ? 1 : 0);
+                for (int t = 0; t < 2; ++t) {
+                    for (int i = 0; i < H; ++i) x[i] = extreme == 2 ? (((i + t) & 1) ? -1.f : 1.f) :
+                        (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
+                    cpu::native_quant_act(f, x.data(), act[t].data());
                 }
-                if (!equal) { ++bad; std::printf("QFN type=%d nt=%d vnni=%d PARITY FAILED\n", type, nt, v); continue; }
-                for (int streaming : {0, 1}) {
-                    // All weights of each selected expert are visited, not just a small prefix.
-                    const int count = streaming ? experts : 1;
-                    const int reps = streaming ? 1 : 64;
-                    const double calls = (double) count * reps * ((FF + rows - 1) / rows);
-                    auto run = [&](int mode) {
-                        const double t0 = now_ms();
-                        for (int rep = 0; rep < reps; ++rep)
-                            for (int e = 0; e < count; ++e)
-                                for (int rr = 0; rr < FF; rr += rows)
-                                    fn(mode, type, arena.data() + (size_t) e * bytes, f.gu_row, f.up_off,
-                                       H, ap, nt, b, rr, std::min(FF, rr + rows));
-                        return (now_ms() - t0) * 1000.0 / calls;
-                    };
-                    for (int baseline : {0, 1}) {
-                        run(baseline); run(2);
-                        double us[2][4];
-                        for (int k = 0; k < 4; ++k) {
-                            if (k & 1) { us[1][k] = run(2); us[0][k] = run(baseline); }
-                            else { us[0][k] = run(baseline); us[1][k] = run(2); }
+                for (int begin : {0, 13}) {
+                    for (int t = 0; t < 2; ++t)
+                        fn(0, type, fixture.data(), f.gu_row, f.up_off, H, ap + t, 1, a + t, begin, FF);
+                    for (int mode = 0; mode < modes; ++mode) {
+                        for (int nt : {1, 2}) {
+                            for (int offset = 0; offset + nt <= 2; ++offset) {
+                                fn(mode, type, fixture.data(), f.gu_row, f.up_off, H, ap + offset, nt, b + offset, begin, FF);
+                                for (int t = offset; t < offset + nt; ++t)
+                                    if (std::memcmp(a[t] + begin, b[t] + begin, (size_t) (FF - begin) * sizeof(float))) {
+                                        ++bad;
+                                        std::printf("QFN type=%d vnni=%d mode=%d nt=%d token=%d begin=%d fixture=%d PARITY FAILED\n",
+                                                    type, v, mode, nt, t, begin, extreme);
+                                    }
+                            }
                         }
-                        std::sort(us[0], us[0] + 4); std::sort(us[1], us[1] + 4);
-                        const double a_us = (us[0][1] + us[0][2]) * 0.5;
-                        const double b_us = (us[1][1] + us[1][2]) * 0.5;
-                        const double moved = (double) count * reps * bytes / calls;
-                        std::printf("QFN type=%d nt=%d vnni=%d %s mode%d %.3f us [%.3f,%.3f] %.2f GB/s; pair %.3f us [%.3f,%.3f] %.2f GB/s; %.3fx bitwise\n",
-                                    type, nt, v, streaming ? "stream" : "hot", baseline,
-                                    a_us, us[0][0], us[0][3], moved / a_us / 1000.0,
-                                    b_us, us[1][0], us[1][3], moved / b_us / 1000.0, a_us / b_us);
                     }
                 }
             }
         }
+        if (bad) return 1;
+        for (int t = 0; t < 2; ++t) {
+            for (int i = 0; i < H; ++i) x[i] = (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
+            cpu::native_quant_act(f, x.data(), act[t].data());
+        }
+        std::printf("QFN type=%d parity all modes PASS; H=%d FF=%d arena=%zu MiB\n", type, H, FF, arena.size() >> 20);
+        for (int nt : {1, 2}) {
+            for (int streaming : {0, 1}) {
+                const int count = streaming ? experts : 1, reps = streaming ? 1 : 32;
+                const double calls = (double) count * reps * ((FF + rows - 1) / rows);
+                const double moved = (double) count * reps * bytes / calls;
+                const int total = modes * (vnni ? 2 : 1);
+                double us[2 * modes][rounds]{};
+                unsigned core[2 * modes][2 * rounds]{};
+                auto run = [&](int k, int sample) {
+                    auto fn = fn_for(k / modes);
+                    const int mode = k % modes;
+                    const unsigned c0 = qfn_core_type();
+                    const double t0 = now_ms();
+                    for (int rep = 0; rep < reps; ++rep)
+                        for (int e = 0; e < count; ++e)
+                            for (int rr = 0; rr < FF; rr += rows)
+                                fn(mode, type, arena.data() + (size_t) e * bytes, f.gu_row, f.up_off,
+                                   H, ap, nt, b, rr, std::min(FF, rr + rows));
+                    const double dt = (now_ms() - t0) * 1000.0 / calls;
+                    const unsigned c1 = qfn_core_type();
+                    if (sample >= 0) {
+                        us[k][sample] = dt;
+                        core[k][2 * sample] = c0;
+                        core[k][2 * sample + 1] = c1;
+                    }
+                };
+                for (int k = 0; k < total; ++k) run(k, -1);
+                // Rotate/reverse order to distribute clocks/thermal drift across modes.
+                for (int j = 0; j < rounds; ++j)
+                    for (int k = 0; k < total; ++k)
+                        run(((j & 1 ? total - 1 - k : k) + j * 3) % total, j);
+                for (int k = 0; k < total; ++k) {
+                    std::sort(us[k], us[k] + rounds);
+                    const double med = (us[k][1] + us[k][2]) * 0.5;
+                    int p = 0, e = 0, other = 0;
+                    for (unsigned ct : core[k]) {
+                        if (ct == 0x40) ++p;
+                        else if (ct == 0x20) ++e;
+                        else ++other;
+                    }
+                    std::printf("QFN type=%d nt=%d vnni=%d %s mode=%d %.3f us [%.3f,%.3f] %.2f GB/s core_samples P=%d E=%d other=%d bitwise\n",
+                                type, nt, k / modes, streaming ? "stream" : "hot", k % modes,
+                                med, us[k][0], us[k][rounds - 1], moved / med / 1000.0, p, e, other);
+                }
+            }
+        }
     }
-    return bad ? 1 : 0;
+    return 0;
 }
 
 }  // namespace
