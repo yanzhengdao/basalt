@@ -320,21 +320,6 @@ __global__ void dm_table_put_kernel(const __grid_constant__ DmTablePut a) {
     for (int i = (int) threadIdx.x; i < a.n; i += (int) blockDim.x) a.tab[a.idx[i]] = a.val[i];
 }
 
-__global__ void dm_residency_put_kernel(const __grid_constant__ DmResidencyPut a) {
-    const int i = (int) threadIdx.x;
-    if (i < a.n) {
-        a.res[a.idx[i]] = a.slot[i];
-        if (a.ptr) a.ptr[a.idx[i]] = a.addr[i];
-    }
-}
-
-bool dec_moe_residency_put(const DmResidencyPut& a, void* stream) {
-    if (a.n < 0 || a.n > kDmResidencyPutMax || (a.n && !a.res)) return false;
-    void* params[] = {(void*) &a};
-    return cudaLaunchKernel((const void*) dm_residency_put_kernel, dim3(1), dim3(kDmResidencyPutMax),
-                            params, 0, (cudaStream_t) stream) == cudaSuccess;
-}
-
 __global__ void dm_zero_words_kernel(unsigned int* p, int n) {
     if ((int) threadIdx.x < n) p[threadIdx.x] = 0u;
 }

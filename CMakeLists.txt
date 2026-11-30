@@ -2091,7 +2091,6 @@ if(BUILD_TESTING)
   add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
-  basalt_gpu_test(NAME dec_moe_residency_table COMMAND dec_moe_parity --residency-table)
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   endif()

@@ -55,39 +55,7 @@ bool Verifier::dm_sync(std::string& err) {
     unsigned long long* const pin_ptab0 = (unsigned long long*) (pin + (pin ? (size_t) LE * 4 : 0));
     int32_t* const pin_res1 = (int32_t*) (pin + (pin ? (size_t) LE * 12 : 0));
     unsigned long long* const pin_ptab1 = (unsigned long long*) (pin + (pin ? (size_t) LE * 16 : 0));
-    const auto address0 = [&](int32_t slot) -> unsigned long long {
-        return slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
-                                                                                        : (size_t) slot * hits_.blob))
-                         : 0ull;
-    };
-    const bool changed0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
-    bool sparse0 = false;
-    if (changed0 && d->pdev < 0 && d->xp.empty()) {
-        basalt::kernels::DmResidencyPut put;
-        put.res = d->res0;
-        put.ptr = d->ptab0;
-        bool dense = false;
-        for (size_t i = 0; i < LE; ++i) {
-            const int32_t slot = hits_.h_res[i];
-            if (slot == d->shadow0[i]) continue;
-            if (put.n == basalt::kernels::kDmResidencyPutMax) { dense = true; break; }
-            const int j = put.n++;
-            put.idx[j] = (uint32_t) i;
-            put.slot[j] = slot;
-            put.addr[j] = address0(slot);
-        }
-        if (!dense) {
-            decode_events().tag(1u << 4);
-            if (!basalt::kernels::dec_moe_residency_put(put, cs_)) {
-                err = "verify: sparse primary residency update";
-                return false;
-            }
-            for (int j = 0; j < put.n; ++j) d->shadow0[put.idx[j]] = put.slot[j];
-            sparse0 = true;
-        }
-    }
-    // First load and wholesale placement changes retain the original bulk upload.
-    const bool up0 = changed0 && !sparse0 && span(hits_.h_res, d->shadow0, a, b);
+    const bool up0 = span(hits_.h_res, d->shadow0, a, b);
     if (up0) {
         decode_events().tag(1u << 4);
         const int32_t* src = d->shadow0.data() + a;
@@ -103,7 +71,9 @@ bool Verifier::dm_sync(std::string& err) {
         if (!pin) { pv.resize(b - a); p = pv.data(); }
         for (size_t i = a; i < b; ++i) {
             const int32_t slot = d->shadow0[i];
-            p[i - a] = address0(slot);
+            p[i - a] = slot >= 0 ? (unsigned long long) (hits_.cache_base + (hits_.slot_off ? (size_t) hits_.slot_off[slot]
+                                                                                             : (size_t) slot * hits_.blob))
+                                 : 0ull;
         }
         if (copy_small(d->ptab0 + a, p, (b - a) * 8, cs_) != cudaSuccess) {
             err = "verify: glue table upload";
