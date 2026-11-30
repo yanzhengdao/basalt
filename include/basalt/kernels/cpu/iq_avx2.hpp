@@ -65,4 +65,12 @@ void iq4nl256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const vo
 void iq4nl256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                              float* const* out, int r0, int r1);
 
+
+// E-core candidate, testable independently. Both functions require AVX-VNNI
+// support checked by the caller. False means the normal path must run.
+bool iq256_gu_rows_pair_vnni(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                             const void* const* act, int nt, float* const* ff, int r0, int r1);
+bool iq256_gu_rows_try_ecore(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                             const void* const* act, int nt, float* const* ff, int r0, int r1);
+
 }  // namespace basalt::kernels::cpu

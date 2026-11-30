@@ -235,6 +235,11 @@ template <> struct Fmt32<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 
     }
 };
 
+#if defined(BASALT_IQ_PAIR_HELPERS_ONLY)
+}  // namespace
+}  // namespace basalt::kernels::cpu
+#else
+
 template <int TY, int NT, bool Exact = false>
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     __m256 accf[NT];
@@ -792,3 +797,4 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
 }
 
 }  // namespace basalt::kernels::cpu
+#endif  // BASALT_IQ_PAIR_HELPERS_ONLY

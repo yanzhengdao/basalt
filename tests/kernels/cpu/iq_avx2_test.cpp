@@ -24,21 +24,20 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/core/diag.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
 #include <string>
 #include <vector>
 
-namespace basalt::kernels::cpu {
-void qfn_trial_gu(int, int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
-}
 namespace cpu = basalt::kernels::cpu;
 
 namespace {
@@ -516,10 +515,8 @@ int qfn_compare_on_core(int core_id, unsigned core_type) {
         {"base1", cpu::iq256_gu_rows_mode_base, 1},
         {"vnni0", cpu::iq256_gu_rows_mode_vnni, 0},
         {"vnni1", cpu::iq256_gu_rows_mode_vnni, 1},
-        {"trial0", cpu::qfn_trial_gu, 0}, {"trial1", cpu::qfn_trial_gu, 1},
-        {"trial2", cpu::qfn_trial_gu, 2}, {"trial3", cpu::qfn_trial_gu, 3},
-        {"trial4", cpu::qfn_trial_gu, 4}, {"trial5", cpu::qfn_trial_gu, 5},
-        {"trial6", cpu::qfn_trial_gu, 6},
+        {"paired", nullptr, 0},       // actual production candidate, forced for parity
+        {"dispatch", nullptr, 1},     // actual native_gu_rows, opt-in gate enabled
     };
     constexpr int total = (int) (sizeof variants / sizeof variants[0]);
     const char* core_name = core_type == 0x40 ? "P" : core_type == 0x20 ? "E" : "other";
@@ -544,6 +541,24 @@ int qfn_compare_on_core(int core_id, unsigned core_type) {
                 cpu::native_quant_act(f, x.data(), act[t].data());
             }
         };
+        auto invoke = [&](const Variant& v, const uint8_t* weights, const void* const* inputs,
+                          int nt, float* const* out, int lo, int hi) {
+            if (v.fn) v.fn(v.mode, type, weights, f.gu_row, f.up_off, H, inputs, nt, out, lo, hi);
+            else if (v.mode == 0) {
+                if (!cpu::iq256_gu_rows_pair_vnni(type, weights, f.gu_row, f.up_off, H, inputs, nt, out, lo, hi))
+                    std::abort();  // the forced candidate must handle these shapes
+            } else cpu::native_gu_rows(f, weights, inputs, nt, out, lo, hi);
+        };
+        // Flush the existing 64-call core cache after moving to a pinned core,
+        // without timing or writing any rows, then check the real try-dispatch.
+        bool selected = false;
+        for (int i = 0; i < 65; ++i)
+            selected = cpu::iq256_gu_rows_try_ecore(type, arena.data(), f.gu_row, f.up_off, H, ap, 1, b, 0, 0);
+        if (selected != (core_type == 0x20)) {
+            std::printf("QFN core=%s type=%d unexpected E-core selection=%d\n", core_name, type, (int) selected);
+            return 1;
+        }
+        std::printf("QFN core=%s type=%d E-core selection=%d\n", core_name, type, (int) selected);
         // Compare every candidate against the actual separately compiled production baseline.
         for (int fixture = 0; fixture < 3; ++fixture) {
             std::vector<uint8_t> weights(bytes);
@@ -556,8 +571,7 @@ int qfn_compare_on_core(int core_id, unsigned core_type) {
                 for (const auto& v : variants)
                     for (int nt : {1, 2})
                         for (int offset = 0; offset + nt <= 2; ++offset) {
-                            v.fn(v.mode, type, weights.data(), f.gu_row, f.up_off, H, ap + offset, nt,
-                                 b + offset, begin, FF);
+                            invoke(v, weights.data(), ap + offset, nt, b + offset, begin, FF);
                             for (int t = offset; t < offset + nt; ++t)
                                 if (std::memcmp(a[t] + begin, b[t] + begin, (size_t) (FF - begin) * sizeof(float))) {
                                     std::printf("QFN core=%s type=%d variant=%s nt=%d token=%d fixture=%d PARITY FAILED\n",
@@ -584,8 +598,7 @@ int qfn_compare_on_core(int core_id, unsigned core_type) {
                     for (int rep = 0; rep < reps; ++rep)
                         for (int e = 0; e < count; ++e)
                             for (int rr = 0; rr < FF; rr += rows)
-                                v.fn(v.mode, type, arena.data() + (size_t) e * bytes, f.gu_row, f.up_off,
-                                     H, ap, nt, b, rr, std::min(FF, rr + rows));
+                                invoke(v, arena.data() + (size_t) e * bytes, ap, nt, b, rr, std::min(FF, rr + rows));
                     const double dt = (now_ms() - t0) * 1000.0 / calls;
                     const unsigned c1 = qfn_core_type();
                     core_ok &= c0 == core_type && c1 == core_type;
@@ -614,6 +627,7 @@ int qfn_compare_on_core(int core_id, unsigned core_type) {
 
 int qfn_iq_compare(bool vnni) {
     if (!vnni) { std::printf("QFN isolated VNNI experiment SKIPPED: AVX-VNNI unavailable\n"); return 0; }
+    basalt::core::diagnostics().exp["qfn_iq_ecore"] = 1.0;
     const auto topo = basalt::platform::detect_cpu_topology(false);
     int result = 0;
     // Only this short-lived test thread is pinned; the calling thread and the
@@ -698,6 +712,18 @@ int main(int argc, char** argv) {
                 if (vnni) {
                     cpu::iq256_gu_rows_vnni(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, fv, 0, FF);
                     cpu::iq256_rows_vnni(type, blob.data(), f.gu_row, H, ap, nt, dv, 0, FF);
+                    if ((nt == 1 || nt == 2) && (type == 18 || type == 21 || type == 22)) {
+                        std::vector<std::vector<float>> pair(nt, std::vector<float>(FF));
+                        float* pp[MAXT];
+                        for (int t = 0; t < nt; ++t) pp[t] = pair[(size_t) t].data();
+                        if (!cpu::iq256_gu_rows_pair_vnni(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, pp, 0, FF))
+                            ++bad;
+                        for (int t = 0; t < nt; ++t)
+                            if (std::memcmp(fb[t], pp[t], FF * sizeof(float))) {
+                                std::printf("MISMATCH E-core paired type %d nt %d fixture %d token %d\n", type, nt, mode, t);
+                                ++bad;
+                            }
+                    }
                     for (int t = 0; t < nt; ++t) {
                         ++compared;
                         if (std::memcmp(fb[t], fv[t], FF * 4) || std::memcmp(db[t], dv[t], FF * 4)) {

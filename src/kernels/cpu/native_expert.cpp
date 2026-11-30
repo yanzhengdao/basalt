@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -252,6 +253,18 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
         if (avx2 && iq256_supported(f.gu_type)) {
+            // Temporary opt-in A/B, restricted to the tested QFN expert
+            // geometry and ordinary uniform SwiGLU. Other geometries and
+            // AVX-512/mixed/limited paths are untouched.
+            if constexpr (platform::kX86) {
+                static const bool qfn_ecore = basalt::core::exp_flag("qfn_iq_ecore", 0) != 0;
+                static const bool vnni = cpu_avxvnni_ok();
+                if (qfn_ecore && vnni && f.n_embd == 2560 && f.n_ff == 640 && f.tail == 0 &&
+                    !f.gelu && f.up_softcap <= 0.f && f.gu_row == f.up_row &&
+                    iq256_gu_rows_try_ecore(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd,
+                                            act, nt, ff, r0, r1))
+                    return;
+            }
             iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }

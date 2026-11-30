@@ -72,3 +72,37 @@ distinguish compiler effects. All variants must match the isolated baseline
 bitwise before timing. 264 timing rows if both core classes are available.
 This remains single-thread synthetic performance, not a pool or end-to-end
 benchmark. No new kernels or tuning options beyond the existing candidates.
+
+## Round 4: opt-in integration of E-core winners
+
+V3 pinned results (285HX): 264 rows, six parity groups passed. E-core
+streaming nt=1/2: IQ2_S 57.534/63.293 -> 43.508/52.416 us; IQ3_XXS
+49.488/59.077 -> 44.940/53.858; IQ3_S 73.523/77.685 -> 54.568/63.707.
+P-core keeps grouped gather. These are measured single-core candidate
+results, not production or end-to-end numbers.
+
+Move only the three winning paired algorithms into an independent
+iq_ecore_avx2_vnni.cpp. Reuse Fmt32 with BMI2=0 (same scalar index arithmetic
+as trial5; IQ3_XXS never used PDEP), VNNI integer accumulation and original
+floating reduction. The shared include's helpers-only guard avoids compiling
+duplicate baseline exports. Remove the other temporary comparison kernels.
+Because the TU and decoder spelling differ from V3, production performance
+must be verified again rather than assumed.
+
+Opt-in via --exp qfn_iq_ecore=1, default off. Gate in native_gu_rows on tested
+2560x640 geometry, uniform plain SwiGLU, no tail and supported x86 VNNI path.
+The existing Intel hybrid gather/core cache selects E cores for nt 1/2
+and types 18/21/22; all other cases keep baseline. Geometry is a guard,
+not a model identity: another model with identical geometry could use
+this path if the experiment is explicitly enabled. No pool tuning or
+weight/cache/quantization changes. Core cache can lag OS migration by up
+to 63 calls, like existing dispatch; results are bitwise intended.
+
+Ordinary iq_avx2_test adds forced pair parity against the already tested
+baseline. --qfn-compare now uses the actual linked candidate and native
+dispatch, validates the E-core selection with pinned cores, and benchmarks
+base0/base1/vnni0/vnni1/paired/dispatch (144 rows if P and E available).
+After passing, compare the same engine/config with qfn_iq_ecore=0 and 1,
+fixed expert placement for greedy identity and matched real-task A/B.
+Do not change MTP, KV, profile, pool or context concurrently. Not compiled
+or validated on the target at commit time. Merge only after measured gain.
