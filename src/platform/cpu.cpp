@@ -237,6 +237,14 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
 
 int current_cpu() { return -1; }
 
+bool pin_current_thread_to_cpu(int cpu) {
+    if (cpu < 0 || cpu / 64 >= GetActiveProcessorGroupCount()) return false;
+    GROUP_AFFINITY target{};
+    target.Group = (WORD) (cpu / 64);
+    target.Mask = KAFFINITY(1) << (cpu % 64);
+    return SetThreadGroupAffinity(GetCurrentThread(), &target, nullptr) != 0;
+}
+
 #else
 // --------------------------------------------------------------------------------------------- Linux
 
@@ -488,6 +496,14 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus) {
 }
 
 int current_cpu() { return sched_getcpu(); }
+
+bool pin_current_thread_to_cpu(int cpu) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return false;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof set, &set) == 0;
+}
 
 #endif
 

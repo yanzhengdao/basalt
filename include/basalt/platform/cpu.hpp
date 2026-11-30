@@ -54,6 +54,10 @@ bool pin_thread_to_cpus(std::thread& th, const std::vector<int>& cpus);
 /// The logical processor the calling thread is running on, or -1 when unknown.
 int current_cpu();
 
+/// Pin the calling benchmark thread to one logical processor. No change to
+/// serving worker affinity. False if the requested processor is inaccessible.
+bool pin_current_thread_to_cpu(int cpu);
+
 /// Arm64: whether the CPU, as the OS reports it, has the Armv8.2 dot product (sdot / udot), which every NEON kernel
 /// of the engine uses. False on x86-64.
 bool cpu_has_arm_dotprod();

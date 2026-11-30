@@ -47,3 +47,28 @@ start/end of each timed pass (P=0x40, E=0x20); not proof of thread pinning.
 Run the same --qfn-compare command; no model or configuration changes. If all
 samples are P, E-core conclusions remain untested. No candidate selected by
 serving; no measured improvement asserted until the new log is available.
+
+## Round 3: isolated, pinned P/E comparison
+
+Round 2 passed all mode parity checks but nearly all measurements were on P-cores.
+IQ3_S old half timings also regressed substantially versus round 1; the large
+relative gain over that slowed path cannot be credited as a real improvement.
+
+Restore the production IQ include and public header exactly from af4f6d2495cb0948397ba890d71cd87844e5648e.
+Compile VNNI candidates only into iq_avx2_test, using a separate translation unit
+with private snapshot symbols and the same ISA flags. base0/base1 and vnni0/vnni1
+call the restored actual library; trial0/trial1 call the unchanged algorithms in
+the candidate TU as code-generation controls. trial2..6 are the prior candidates.
+No experimental kernel is selected or linked by the engine. The copied helper
+logic is temporary test-only code; remove it when a winner is integrated.
+
+--qfn-compare now automatically tests one pinned P and one pinned E logical
+processor, detected through topology enumeration and verified CPUID. The Windows
+serving affinity stub stays unchanged; the new explicit current-thread pin
+function is used only by the short-lived benchmark thread. Failure to obtain a
+core is logged; hybrid comparisons lacking either class are incomplete.
+Compare against vnni1 on P and vnni0 on E; also compare base0/1 and trial0/1 to
+distinguish compiler effects. All variants must match the isolated baseline
+bitwise before timing. 264 timing rows if both core classes are available.
+This remains single-thread synthetic performance, not a pool or end-to-end
+benchmark. No new kernels or tuning options beyond the existing candidates.

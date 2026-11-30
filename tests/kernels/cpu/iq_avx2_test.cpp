@@ -23,6 +23,7 @@
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +36,9 @@
 #include <string>
 #include <vector>
 
+namespace basalt::kernels::cpu {
+void qfn_trial_gu(int, int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
+}
 namespace cpu = basalt::kernels::cpu;
 
 namespace {
@@ -494,7 +498,7 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
 // Targeted same-process comparison: distinct activations, same raw bytes, ABBA ordering.
 // Each streaming pass visits an arena larger than the target CPU's LLC. Only a
 // passing bitwise comparison is timed; no model load or GPU is needed.
-// CPUID snapshots only: these cannot prove absence of migration mid-pass.
+// CPUID after pinning identifies Intel's P/E type without assuming processor numbering.
 unsigned qfn_core_type() {
     unsigned r[4]{};
     basalt::platform::cpuid(0, 0, r);
@@ -503,9 +507,23 @@ unsigned qfn_core_type() {
     return r[0] >> 24;
 }
 
-int qfn_iq_compare(bool vnni) {
-    int bad = 0;
-    constexpr int rows = 128, modes = 7, rounds = 4;
+int qfn_compare_on_core(int core_id, unsigned core_type) {
+    constexpr int rows = 128, rounds = 4;
+    using Fn = decltype(&cpu::iq256_gu_rows_mode_vnni);
+    struct Variant { const char* name; Fn fn; int mode; };
+    const Variant variants[] = {
+        {"base0", cpu::iq256_gu_rows_mode_base, 0},
+        {"base1", cpu::iq256_gu_rows_mode_base, 1},
+        {"vnni0", cpu::iq256_gu_rows_mode_vnni, 0},
+        {"vnni1", cpu::iq256_gu_rows_mode_vnni, 1},
+        {"trial0", cpu::qfn_trial_gu, 0}, {"trial1", cpu::qfn_trial_gu, 1},
+        {"trial2", cpu::qfn_trial_gu, 2}, {"trial3", cpu::qfn_trial_gu, 3},
+        {"trial4", cpu::qfn_trial_gu, 4}, {"trial5", cpu::qfn_trial_gu, 5},
+        {"trial6", cpu::qfn_trial_gu, 6},
+    };
+    constexpr int total = (int) (sizeof variants / sizeof variants[0]);
+    const char* core_name = core_type == 0x40 ? "P" : core_type == 0x20 ? "E" : "other";
+    std::printf("QFN pinned core=%s cpu=%d cpuid=0x%x\n", core_name, core_id, core_type);
     for (int type : {22, 18, 21}) {
         cpu::NativeFmt f;
         std::string err;
@@ -519,90 +537,109 @@ int qfn_iq_compare(bool vnni) {
         const void* ap[2] = {act[0].data(), act[1].data()};
         float out0[2][FF], out1[2][FF];
         float* a[2] = {out0[0], out0[1]}, *b[2] = {out1[0], out1[1]};
-        auto fn_for = [&](int v) { return v ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_base; };
-        for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-            auto fn = fn_for(v);
-            for (int extreme : {0, 1, 2}) {
-                std::vector<uint8_t> fixture(bytes);
-                fill(fixture, type, 619 + type, extreme == 1 ? 1 : 0);
-                for (int t = 0; t < 2; ++t) {
-                    for (int i = 0; i < H; ++i) x[i] = extreme == 2 ? (((i + t) & 1) ? -1.f : 1.f) :
-                        (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
-                    cpu::native_quant_act(f, x.data(), act[t].data());
-                }
-                for (int begin : {0, 13}) {
-                    for (int t = 0; t < 2; ++t)
-                        fn(0, type, fixture.data(), f.gu_row, f.up_off, H, ap + t, 1, a + t, begin, FF);
-                    for (int mode = 0; mode < modes; ++mode) {
-                        for (int nt : {1, 2}) {
-                            for (int offset = 0; offset + nt <= 2; ++offset) {
-                                fn(mode, type, fixture.data(), f.gu_row, f.up_off, H, ap + offset, nt, b + offset, begin, FF);
-                                for (int t = offset; t < offset + nt; ++t)
-                                    if (std::memcmp(a[t] + begin, b[t] + begin, (size_t) (FF - begin) * sizeof(float))) {
-                                        ++bad;
-                                        std::printf("QFN type=%d vnni=%d mode=%d nt=%d token=%d begin=%d fixture=%d PARITY FAILED\n",
-                                                    type, v, mode, nt, t, begin, extreme);
-                                    }
-                            }
+        auto activations = [&](int fixture) {
+            for (int t = 0; t < 2; ++t) {
+                for (int i = 0; i < H; ++i) x[i] = fixture == 2 ? (((i + t) & 1) ? -1.f : 1.f) :
+                    (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
+                cpu::native_quant_act(f, x.data(), act[t].data());
+            }
+        };
+        // Compare every candidate against the actual separately compiled production baseline.
+        for (int fixture = 0; fixture < 3; ++fixture) {
+            std::vector<uint8_t> weights(bytes);
+            fill(weights, type, 619 + type, fixture == 1 ? 1 : 0);
+            activations(fixture);
+            for (int begin : {0, 13}) {
+                for (int t = 0; t < 2; ++t)
+                    cpu::iq256_gu_rows_mode_base(0, type, weights.data(), f.gu_row, f.up_off,
+                                                H, ap + t, 1, a + t, begin, FF);
+                for (const auto& v : variants)
+                    for (int nt : {1, 2})
+                        for (int offset = 0; offset + nt <= 2; ++offset) {
+                            v.fn(v.mode, type, weights.data(), f.gu_row, f.up_off, H, ap + offset, nt,
+                                 b + offset, begin, FF);
+                            for (int t = offset; t < offset + nt; ++t)
+                                if (std::memcmp(a[t] + begin, b[t] + begin, (size_t) (FF - begin) * sizeof(float))) {
+                                    std::printf("QFN core=%s type=%d variant=%s nt=%d token=%d fixture=%d PARITY FAILED\n",
+                                                core_name, type, v.name, nt, t, fixture);
+                                    return 1;
+                                }
                         }
-                    }
-                }
             }
         }
-        if (bad) return 1;
-        for (int t = 0; t < 2; ++t) {
-            for (int i = 0; i < H; ++i) x[i] = (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
-            cpu::native_quant_act(f, x.data(), act[t].data());
-        }
-        std::printf("QFN type=%d parity all modes PASS; H=%d FF=%d arena=%zu MiB\n", type, H, FF, arena.size() >> 20);
+        activations(0);
+        std::printf("QFN core=%s type=%d isolated parity PASS H=%d FF=%d arena=%zu MiB\n",
+                    core_name, type, H, FF, arena.size() >> 20);
         for (int nt : {1, 2}) {
             for (int streaming : {0, 1}) {
                 const int count = streaming ? experts : 1, reps = streaming ? 1 : 32;
                 const double calls = (double) count * reps * ((FF + rows - 1) / rows);
                 const double moved = (double) count * reps * bytes / calls;
-                const int total = modes * (vnni ? 2 : 1);
-                double us[2 * modes][rounds]{};
-                unsigned core[2 * modes][2 * rounds]{};
+                double us[total][rounds]{};
+                bool core_ok = true;
                 auto run = [&](int k, int sample) {
-                    auto fn = fn_for(k / modes);
-                    const int mode = k % modes;
+                    const auto& v = variants[k];
                     const unsigned c0 = qfn_core_type();
                     const double t0 = now_ms();
                     for (int rep = 0; rep < reps; ++rep)
                         for (int e = 0; e < count; ++e)
                             for (int rr = 0; rr < FF; rr += rows)
-                                fn(mode, type, arena.data() + (size_t) e * bytes, f.gu_row, f.up_off,
-                                   H, ap, nt, b, rr, std::min(FF, rr + rows));
+                                v.fn(v.mode, type, arena.data() + (size_t) e * bytes, f.gu_row, f.up_off,
+                                     H, ap, nt, b, rr, std::min(FF, rr + rows));
                     const double dt = (now_ms() - t0) * 1000.0 / calls;
                     const unsigned c1 = qfn_core_type();
-                    if (sample >= 0) {
-                        us[k][sample] = dt;
-                        core[k][2 * sample] = c0;
-                        core[k][2 * sample + 1] = c1;
-                    }
+                    core_ok &= c0 == core_type && c1 == core_type;
+                    if (sample >= 0) us[k][sample] = dt;
                 };
                 for (int k = 0; k < total; ++k) run(k, -1);
-                // Rotate/reverse order to distribute clocks/thermal drift across modes.
                 for (int j = 0; j < rounds; ++j)
                     for (int k = 0; k < total; ++k)
                         run(((j & 1 ? total - 1 - k : k) + j * 3) % total, j);
+                if (!core_ok) {
+                    std::printf("QFN core=%s core-type mismatch, timings rejected\n", core_name);
+                    return 1;
+                }
                 for (int k = 0; k < total; ++k) {
                     std::sort(us[k], us[k] + rounds);
                     const double med = (us[k][1] + us[k][2]) * 0.5;
-                    int p = 0, e = 0, other = 0;
-                    for (unsigned ct : core[k]) {
-                        if (ct == 0x40) ++p;
-                        else if (ct == 0x20) ++e;
-                        else ++other;
-                    }
-                    std::printf("QFN type=%d nt=%d vnni=%d %s mode=%d %.3f us [%.3f,%.3f] %.2f GB/s core_samples P=%d E=%d other=%d bitwise\n",
-                                type, nt, k / modes, streaming ? "stream" : "hot", k % modes,
-                                med, us[k][0], us[k][rounds - 1], moved / med / 1000.0, p, e, other);
+                    std::printf("QFN core=%s cpu=%d type=%d nt=%d %s variant=%s %.3f us [%.3f,%.3f] %.2f GB/s bitwise\n",
+                                core_name, core_id, type, nt, streaming ? "stream" : "hot", variants[k].name,
+                                med, us[k][0], us[k][rounds - 1], moved / med / 1000.0);
                 }
             }
         }
     }
     return 0;
+}
+
+int qfn_iq_compare(bool vnni) {
+    if (!vnni) { std::printf("QFN isolated VNNI experiment SKIPPED: AVX-VNNI unavailable\n"); return 0; }
+    const auto topo = basalt::platform::detect_cpu_topology(false);
+    int result = 0;
+    // Only this short-lived test thread is pinned; the calling thread and the
+    // inference process are unaffected. Recheck CPUID after each successful pin.
+    std::thread worker([&] {
+        int tested = 0;
+        for (unsigned want : {0x40u, 0x20u}) {
+            int found = -1;
+            for (int id : topo.worker_cores) {
+                if (!basalt::platform::pin_current_thread_to_cpu(id)) continue;
+                if (qfn_core_type() == want) { found = id; break; }
+            }
+            if (found < 0) {
+                std::printf("QFN core=0x%x not available or pin failed\n", want);
+                continue;
+            }
+            ++tested;
+            if (qfn_compare_on_core(found, want)) { result = 1; return; }
+        }
+        if (tested == 0 || (topo.is_hybrid && tested != 2)) {
+            std::printf("QFN incomplete P/E comparison: tested=%d hybrid=%d\n", tested, (int) topo.is_hybrid);
+            result = 1;
+        }
+    });
+    worker.join();
+    return result;
 }
 
 }  // namespace
