@@ -82,8 +82,11 @@ public:
         basalt::core::decode_gaps().mark(16);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
-        runtime_.policy->observe(from_sfx, T, a, sfx_match,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        runtime_.policy->observe(from_sfx, T, a, sfx_match, ms);
+        // note_draft_probs saved these before draft_next overwrote dprob.
+        if (cost_mtp && !from_sfx && T >= 1 && T - 1 <= wprob_n)
+            cost_mtp->observe_window(wprob, T, a, ms);
     }
     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }
     void shed_low() { runtime_.shed_if_low(); }
@@ -129,6 +132,8 @@ private:
     std::vector<int32_t> drafts{};
     std::vector<float> dprob{};
     basalt::core::DraftCumAdapt cum_adapt{};   // this request's draft threshold
+    std::optional<basalt::spec::DraftPolicy> cost_mtp; // opt-in solo MTP window experiment
+    int64_t cost_mtp_windows{}, cost_mtp_trimmed{}, cost_mtp_rows{};
     std::vector<int32_t> sbuf{};
     int64_t sfx_windows{};
     int64_t sfx_drafts{};

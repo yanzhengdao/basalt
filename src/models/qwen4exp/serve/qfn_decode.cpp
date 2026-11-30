@@ -80,6 +80,16 @@ void QfnRequest::decode_state_begin() {
     held.out.assign((size_t) runtime_.S, 0);
     win_b = std::vector<int32_t>((size_t) runtime_.S, 0);
     n_chain = 0;                       // drafts the last chain produced
+    cost_mtp.reset();
+    cost_mtp_windows = cost_mtp_trimmed = cost_mtp_rows = 0;
+    // Keep the first experiment away from shared/paired windows, quality scoring,
+    // lossy acceptance and grammar resampling. Suffix lookup keeps its old policy.
+    if (basalt::core::exp_flag("qfn_cost_mtp", 0) != 0 && runtime_.mtp_on &&
+        runtime_.S_mtp > 1 && runtime_.o.batch == 0 && !in_slot && !runtime_.multi_gpu &&
+        !runtime_.pipe_on && ppl == nullptr && !relax_on && gguard == nullptr) {
+        cost_mtp.emplace(runtime_.S_mtp, 0.03, true);
+        basalt::log::info("basalt serve", "QFN cost-aware MTP verify window experiment enabled");
+    }
     full_ema = 0.5;                 // how often windows are accepted whole
     pair_hint = false;                // windows are accepted whole often enough to run the chain on for a guess
     pair_req = runtime_.pipe_on && ppl == nullptr && !relax_on && gguard == nullptr && hist_n == 0 && !in_slot && req_logprobs < 0 &&
@@ -134,6 +144,15 @@ inline int QfnRequest::draft_window() {
         if (held.on) T = held.T;
         else
         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+    if (cost_mtp && !first_window && !held.on) {
+        // The original confidence cutoff and actual chain length bound the
+        // candidate. Never verify a draft the GPU did not generate.
+        const int original = std::min(T, n_chain + 1);
+        T = cost_mtp->window(dprob.data(), original - 1);
+        ++cost_mtp_windows;
+        cost_mtp_trimmed += T < original;
+        cost_mtp_rows += original - T;
+    }
     return T;
 }
 
@@ -429,7 +448,7 @@ inline bool QfnRequest::after_accept(int T, int& a, int e0, bool from_sfx, bool 
 
 inline void QfnRequest::note_draft_probs(bool from_sfx) {
     wprob_n = std::min(runtime_.S_mtp, 16);
-    if (draft_log != nullptr)
+    if (draft_log != nullptr || cost_mtp)
         for (int i = 0; i < wprob_n; ++i) wprob[i] = first_window || from_sfx ? -1.0f : dprob[(size_t) i];
 }
 
@@ -516,6 +535,9 @@ void QfnRequest::decode_end() {
     if (copy_live) adapt_timed(adapt_stats.enabled, adapt_stats.ram_commit,
                               [&] { runtime_.src.commit_exchanges(); });   // swaps applied early: the rest of their copies
     copy_live = false;
+    if (cost_mtp)
+        basalt::log::info("basalt serve", "QFN cost-aware MTP: %lld decisions, %lld trimmed, %lld candidate rows removed (before suffix selection)",
+                          (long long) cost_mtp_windows, (long long) cost_mtp_trimmed, (long long) cost_mtp_rows);
 }
 
 Flow QfnRequest::decode() { return decode_loop(*this); }
