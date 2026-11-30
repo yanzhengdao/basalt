@@ -490,14 +490,92 @@ int check_multitoken_bounds(bool vnni, bool avx512) {
     return bad;
 }
 
+// Targeted same-process comparison: distinct activations, same raw bytes, ABBA ordering.
+// Each streaming pass visits an arena larger than the target CPU's LLC. Only a
+// passing bitwise comparison is timed; no model load or GPU is needed.
+int qfn_iq_compare(bool vnni) {
+    int bad = 0;
+    constexpr int rows = 128;
+    for (int type : {22, 18, 21}) {
+        cpu::NativeFmt f;
+        std::string err;
+        if (!cpu::native_fmt(type, 20, H, FF, f, err)) { std::printf("%s\n", err.c_str()); return 1; }
+        const size_t bytes = 2 * f.up_off;
+        const int experts = (int) ((96ull << 20) / bytes) + 1;
+        std::vector<uint8_t> arena(bytes * (size_t) experts);
+        fill(arena, type, 1729 + type, 0);
+        // fill() resets each quant block's scale; all expert boundaries are block aligned.
+        std::vector<std::vector<uint8_t>> act(2, std::vector<uint8_t>(cpu::kNativeActBytes));
+        std::vector<float> x(H);
+        const void* ap[2] = {act[0].data(), act[1].data()};
+        float out0[2][FF], out1[2][FF];
+        float* a[2] = {out0[0], out0[1]}, *b[2] = {out1[0], out1[1]};
+        for (int t = 0; t < 2; ++t) {
+            for (int i = 0; i < H; ++i) x[i] = (float) (((i * 17 + t * 11) % 251) - 125) / 125.f;
+            cpu::native_quant_act(f, x.data(), act[t].data());
+        }
+        for (int v = 0; v < (vnni ? 2 : 1); ++v) {
+            auto fn = v ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_base;
+            for (int nt : {1, 2}) {
+                // Parity over full rows and offset ranges with random and extreme codes.
+                bool equal = true;
+                for (int extreme : {0, 1}) {
+                    std::vector<uint8_t> fixture(bytes);
+                    fill(fixture, type, 619 + type, extreme);
+                    for (int begin : {0, 13}) {
+                        fn(0, type, fixture.data(), f.gu_row, f.up_off, H, ap, nt, a, begin, FF);
+                        fn(2, type, fixture.data(), f.gu_row, f.up_off, H, ap, nt, b, begin, FF);
+                        for (int t = 0; t < nt; ++t)
+                            equal &= std::memcmp(a[t] + begin, b[t] + begin, (size_t) (FF - begin) * sizeof(float)) == 0;
+                    }
+                }
+                if (!equal) { ++bad; std::printf("QFN type=%d nt=%d vnni=%d PARITY FAILED\n", type, nt, v); continue; }
+                for (int streaming : {0, 1}) {
+                    // All weights of each selected expert are visited, not just a small prefix.
+                    const int count = streaming ? experts : 1;
+                    const int reps = streaming ? 1 : 64;
+                    const double calls = (double) count * reps * ((FF + rows - 1) / rows);
+                    auto run = [&](int mode) {
+                        const double t0 = now_ms();
+                        for (int rep = 0; rep < reps; ++rep)
+                            for (int e = 0; e < count; ++e)
+                                for (int rr = 0; rr < FF; rr += rows)
+                                    fn(mode, type, arena.data() + (size_t) e * bytes, f.gu_row, f.up_off,
+                                       H, ap, nt, b, rr, std::min(FF, rr + rows));
+                        return (now_ms() - t0) * 1000.0 / calls;
+                    };
+                    for (int baseline : {0, 1}) {
+                        run(baseline); run(2);
+                        double us[2][4];
+                        for (int k = 0; k < 4; ++k) {
+                            if (k & 1) { us[1][k] = run(2); us[0][k] = run(baseline); }
+                            else { us[0][k] = run(baseline); us[1][k] = run(2); }
+                        }
+                        std::sort(us[0], us[0] + 4); std::sort(us[1], us[1] + 4);
+                        const double a_us = (us[0][1] + us[0][2]) * 0.5;
+                        const double b_us = (us[1][1] + us[1][2]) * 0.5;
+                        const double moved = (double) count * reps * bytes / calls;
+                        std::printf("QFN type=%d nt=%d vnni=%d %s mode%d %.3f us [%.3f,%.3f] %.2f GB/s; pair %.3f us [%.3f,%.3f] %.2f GB/s; %.3fx bitwise\n",
+                                    type, nt, v, streaming ? "stream" : "hot", baseline,
+                                    a_us, us[0][0], us[0][3], moved / a_us / 1000.0,
+                                    b_us, us[1][0], us[1][3], moved / b_us / 1000.0, a_us / b_us);
+                    }
+                }
+            }
+        }
+    }
+    return bad ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool print = false, bench = false;
+    bool print = false, bench = false, qfn = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         print |= a == "--print";
         bench |= a == "--bench";
+        qfn |= a == "--qfn-compare";
     }
     if (!cpu::cpu_avx2_ok()) {
         std::printf("iq_avx2_test SKIPPED: this CPU lacks AVX2\n");
@@ -506,6 +584,7 @@ int main(int argc, char** argv) {
     const bool vnni = cpu::cpu_avxvnni_ok();
     const bool avx512 = cpu::cpu_avx512_ok();
     std::printf("iq_avx2_test: %s, AVX-VNNI %s\n", cpu::cpu_name().c_str(), vnni ? "yes" : "no (base build only)");
+    if (qfn) return qfn_iq_compare(vnni);
     int bad = 0, compared = 0;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);

@@ -598,6 +598,62 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
     }
 }
 
+// Experimental mode 2, only called by the CPU comparison test. Keep the integer
+// and floating reduction order of row_dot for each projection. Share the activation
+// load between two independent dots; no weight expansion or model-format change.
+template <int TY, int NT>
+void gu_rows_pair(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                  float* const* ff, int r0, int r1) {
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    const int nb = n / QK_K;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* gate = blob + (size_t) r * gu_row;
+        const uint8_t* up = gate + up_off;
+        __m256 fg[NT], fu[NT];
+        for (int t = 0; t < NT; ++t) fg[t] = fu[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* bg = gate + (size_t) i * Fmt32<TY>::bytes;
+            const uint8_t* bu = up + (size_t) i * Fmt32<TY>::bytes;
+            rows_ahead(bg + prefetch_ahead);
+            rows_ahead(bu + prefetch_ahead);
+            __m256i ag[NT], au[NT];
+            for (int t = 0; t < NT; ++t) ag[t] = au[t] = _mm256_setzero_si256();
+            for (int j = 0; j < 4; ++j) {
+                for (int half = 0; half < 2; ++half) {
+                    __m256i gg, sg, cg, gu, su, cu;
+                    Fmt32<TY>::decode(bg, j, half, gg, sg, cg);
+                    Fmt32<TY>::decode(bu, j, half, gu, su, cu);
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i a = _mm256_loadu_si256(
+                            (const __m256i*) (y[t][i].qs + 64 * j + 32 * half));
+                        ag[t] = iq_acc(ag[t], _mm256_maddubs_epi16(gg, _mm256_sign_epi8(a, sg)), cg);
+                        au[t] = iq_acc(au[t], _mm256_maddubs_epi16(gu, _mm256_sign_epi8(a, su)), cu);
+                    }
+                }
+            }
+            const float dg = h2f(u16(bg)) * Fmt32<TY>::K;
+            const float du = h2f(u16(bu)) * Fmt32<TY>::K;
+            for (int t = 0; t < NT; ++t) {
+                fg[t] = _mm256_fmadd_ps(_mm256_set1_ps(dg * y[t][i].d), _mm256_cvtepi32_ps(ag[t]), fg[t]);
+                fu[t] = _mm256_fmadd_ps(_mm256_set1_ps(du * y[t][i].d), _mm256_cvtepi32_ps(au[t]), fu[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float g = hsum8(fg[t]), u = hsum8(fu[t]);
+            ff[t][r] = (g / (1.f + std::exp(-g))) * u;
+        }
+    }
+}
+
+template <int TY>
+void gu_rows_pair_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                     float* const* ff, int r0, int r1) {
+    if (nt == 1) gu_rows_pair<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1);
+    else if (nt == 2) gu_rows_pair<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1);
+    else gu_rows_nt<TY, 0>(nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+}
+
 template <int TY, int M, bool Exact = false>
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
@@ -720,10 +776,13 @@ void BASALT_IQ_EXPORT(iq256_gu_rows_mode)(int mode, int type, const uint8_t* blo
         case 17 * 4: gu_rows_nt<17, 0>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 18 * 4: gu_rows_nt<18, 0>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 18 * 4 + 1: gu_rows_nt<18, 1>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 18 * 4 + 2: gu_rows_pair_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21 * 4: gu_rows_nt<21, 0>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21 * 4 + 1: gu_rows_nt<21, 1>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 21 * 4 + 2: gu_rows_pair_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22 * 4: gu_rows_nt<22, 0>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22 * 4 + 1: gu_rows_nt<22, 1>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 22 * 4 + 2: gu_rows_pair_nt<22>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 23 * 4: gu_rows_nt<23, 0>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }

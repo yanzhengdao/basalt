@@ -35,7 +35,8 @@ void iq256_rows_vnni(int ggml_type, const uint8_t* w, size_t row_bytes, int n, c
 
 /// The rows of IQ3_S, IQ3_XXS and IQ2_S in one kernel mode, for the tests: 0 decodes each 32-value half alone, 1 a
 /// 64-value group at a time with its grid rows gathered.  The functions above pick 1 on the cores where gathers are
-/// fast (the AVX-VNNI build only) and 0 elsewhere.  Both modes give the same bits; other formats ignore the mode.
+/// fast (the AVX-VNNI build only) and 0 elsewhere. Both modes give the same bits; other formats ignore the mode.
+/// Gate/up mode 2 is a test-only paired-dot candidate for nt=1/2 (otherwise mode 0).
 void iq256_gu_rows_mode_base(int mode, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* const* act, int nt, float* const* ff, int r0, int r1);
 void iq256_gu_rows_mode_vnni(int mode, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
