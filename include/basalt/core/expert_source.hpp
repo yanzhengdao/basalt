@@ -19,7 +19,6 @@
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
-#include "basalt/core/ram_file_rank.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
@@ -385,11 +384,6 @@ public:
     /// `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
 
-    // Optional logical host-blob observation; begin/end at drained solo request boundaries.
-    bool ram_file_probe_begin();
-    void ram_file_probe_cancel();
-    std::vector<RamFileSample> ram_file_probe_end(const std::vector<int32_t>& gpu_slots);
-
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
@@ -411,9 +405,6 @@ private:
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
     static constexpr uint64_t kNoComplement = detail::kNoCacheComplement;
-    struct ProbeCount { std::atomic<uint64_t> ram{0}, file{0}; };
-    std::unique_ptr<ProbeCount[]> probe_counts_;
-    std::atomic<ProbeCount*> probe_active_{nullptr};
     std::atomic<uint64_t> file_us_{0};
     std::atomic<int64_t> ram_reads_{0};
     std::atomic<uint64_t> file_read_bytes_{0};

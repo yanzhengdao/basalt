@@ -278,8 +278,6 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
-    ram_file_probe_cancel();
-    probe_counts_.reset();
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -1320,39 +1318,6 @@ int64_t FileExpertSource::commit_exchanges() {
     return n;
 }
 
-bool FileExpertSource::ram_file_probe_begin() {
-    ram_file_probe_cancel();
-    if (!complement_ready_ || blobs_ <= 0 || complement_offsets_.size() != (size_t) blobs_ ||
-        std::none_of(complement_offsets_.begin(), complement_offsets_.end(),
-                     [](uint64_t off) { return off == kNoComplement; })) return false;
-    if (!probe_counts_) probe_counts_ = std::make_unique<ProbeCount[]>((size_t) blobs_);
-    for (size_t i = 0; i < (size_t) blobs_; ++i) {
-        probe_counts_[i].ram.store(0, std::memory_order_relaxed);
-        probe_counts_[i].file.store(0, std::memory_order_relaxed);
-    }
-    probe_active_.store(probe_counts_.get(), std::memory_order_release);
-    return true;
-}
-
-void FileExpertSource::ram_file_probe_cancel() {
-    probe_active_.store(nullptr, std::memory_order_release);
-}
-
-std::vector<RamFileSample> FileExpertSource::ram_file_probe_end(const std::vector<int32_t>& gpu_slots) {
-    auto* counts = probe_active_.exchange(nullptr, std::memory_order_acq_rel);
-    std::vector<RamFileSample> result;
-    if (!counts || !complement_ready_ || gpu_slots.size() != (size_t) blobs_) return result;
-    result.reserve((size_t) blobs_);
-    for (size_t i = 0; i < (size_t) blobs_; ++i) {
-        const auto tier = gpu_slots[i] >= 0 ? RamFileTier::gpu :
-            (complement_offsets_[i] == kNoComplement ? RamFileTier::file : RamFileTier::ram);
-        result.push_back({i, layer_blob_bytes_[i / (size_t) n_expert_],
-                          counts[i].ram.load(std::memory_order_relaxed),
-                          counts[i].file.load(std::memory_order_relaxed), tier});
-    }
-    return result;
-}
-
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -1375,13 +1340,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             file_read_bytes_.fetch_add(layer_blob_bytes_[(size_t) layer], std::memory_order_relaxed);
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) {
-        ++reads_;
-        if (auto* counts = probe_active_.load(std::memory_order_acquire)) {
-            auto& counter = from_files ? counts[index].file : counts[index].ram;
-            counter.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    if (result != nullptr) ++reads_;
     return result;
 }
 
