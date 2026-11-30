@@ -11,6 +11,7 @@ namespace basalt::models::qwen4exp::serve {
 class QfnRequest final : public Request {
 public:
     explicit QfnRequest(QfnRuntime& runtime) : Request(runtime), runtime_(runtime) {}
+    ~QfnRequest() override { if (ram_file_probe) runtime_.src.ram_file_probe_cancel(); }
 
     static constexpr bool kSpeculates = true;
     // ---- the window loop's calls; defined in the one file that instantiates it
@@ -154,6 +155,7 @@ private:
     double dt_run{};
     double dt_commit{};
     double dt_draft{};
+    bool ram_file_probe = false;
     int64_t dec_windows{};
     int64_t dec_T{};
     int64_t decode_hits0{};

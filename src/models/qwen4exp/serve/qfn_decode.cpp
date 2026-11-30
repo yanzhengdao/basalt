@@ -109,6 +109,10 @@ void QfnRequest::decode_stats_begin() {
     swapped0 = runtime_.xq_swapped;
     noplace0 = runtime_.xq_noplace;
     // the RAM and file tiers of this request (the mmap source; 0 with the arena)
+    if (runtime_.o.batch == 0 && !in_slot && ppl == nullptr && !runtime_.multi_gpu &&
+        !runtime_.peer.valid() && !runtime_.pipe_on && runtime_.srcp == &runtime_.src &&
+        basalt::core::exp_flag("ram_file_probe", 0) != 0)
+        ram_file_probe = runtime_.src.ram_file_probe_begin();
     ram0 = runtime_.src.ram_reads();
     files0 = runtime_.src.file_reads();
     file_bytes0 = runtime_.src.file_read_bytes();

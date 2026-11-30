@@ -352,6 +352,7 @@ private:
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};
+    std::vector<basalt::core::RamFileMove> ram_file_previous;
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
     int64_t xq_noplace{};

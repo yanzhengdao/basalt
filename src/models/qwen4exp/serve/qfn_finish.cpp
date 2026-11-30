@@ -117,6 +117,33 @@ Request::DoneCounts QfnRequest::done_counts() {
 bool QfnRequest::tiers_settle() {
     if (!runtime_.xq_drain()) return false;
     runtime_.xq_saturated = false;   // the next request starts at the base cap
+    if (ram_file_probe) {
+        const auto samples = runtime_.src.ram_file_probe_end(runtime_.host_res);
+        ram_file_probe = false;
+        if (!samples.empty()) {
+            uint64_t ram = 0, file = 0, hot = 0, cold = 0, bytes = 0;
+            size_t unique_file = 0;
+            for (const auto& s : samples) {
+                ram += s.ram_reads; file += s.file_reads;
+                unique_file += s.file_reads != 0;
+            }
+            const size_t previous = runtime_.ram_file_previous.size();
+            const auto replay = basalt::core::replay_ram_file(runtime_.ram_file_previous, samples);
+            auto moves = basalt::core::rank_ram_file(samples, 64);
+            for (const auto& m : moves) {
+                hot += m.incoming_reads; cold += m.outgoing_reads; bytes += m.bytes;
+            }
+            basalt::log::info("basalt ram-file probe",
+                "tokens=%lld ram_lookups=%llu file_lookups=%llu unique_file=%zu candidates=%zu "
+                "incoming_file_lookups=%llu victim_host_lookups=%llu candidate_mib=%.2f applied=0 "
+                "previous_pairs=%zu replay_eligible=%zu replay_improved=%zu replay_incoming=%llu replay_victim=%llu",
+                (long long) produced_n, (unsigned long long) ram, (unsigned long long) file,
+                unique_file, moves.size(), (unsigned long long) hot, (unsigned long long) cold,
+                (double) bytes / 1048576.0, previous, replay.eligible, replay.improved,
+                (unsigned long long) replay.incoming_reads, (unsigned long long) replay.outgoing_reads);
+            runtime_.ram_file_previous = std::move(moves);
+        }
+    }
     return true;
 }
 
