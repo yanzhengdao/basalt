@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -278,6 +279,8 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    // The queued addresses belong to this mapping; no prefetch may outlive it.
+    drain_advice();
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -410,16 +413,55 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
     return true;
 }
 
+namespace {
+struct AdviceRange { const void* first; uint64_t second; };
+constexpr size_t kAdviceRanges = 128;
+
+void issue_advice(const AdviceRange* ranges, size_t n) {
+    static const bool batched = basalt::core::exp_flag("expert_batch_advice", 0) != 0;
+    if (!batched) {
+        for (size_t i = 0; i < n; ++i)
+            basalt::platform::advise_willneed(ranges[i].first, ranges[i].second);
+        return;
+    }
+    const void* addrs[kAdviceRanges];
+    uint64_t sizes[kAdviceRanges];
+    for (size_t at = 0; at < n; at += kAdviceRanges) {
+        const size_t count = std::min(kAdviceRanges, n - at);
+        for (size_t i = 0; i < count; ++i) {
+            addrs[i] = ranges[at + i].first;
+            sizes[i] = ranges[at + i].second;
+        }
+        // The platform already bounds the number of in-flight prefetch windows.
+        basalt::platform::advise_willneed(addrs, sizes, count);
+    }
+}
+}  // namespace
+
+std::pair<const void*, uint64_t> FileExpertSource::file_advice_range(int64_t layer, int64_t expert) const {
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return {};
+    // The producer owns the current placement. The helper only receives immutable mapped ranges,
+    // never the mutable complement or exchange tables.
+    if (resident_blob(layer, expert) != nullptr) return {};
+    const uint8_t* b = mapped_blob(layer, expert);
+    return b != nullptr ? std::make_pair(static_cast<const void*>(b), layer_blob_bytes_[(size_t) layer])
+                        : std::pair<const void*, uint64_t>{};
+}
+
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || !basalt::platform::read_ahead_enabled()) return false;
+    AdviceRange ranges[kAdviceRanges];
+    size_t count = 0;
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
-        const int64_t l = pairs[i].first, e = pairs[i].second;
-        if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
-        // an expert held in RAM is not read from the file
-        if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
-            continue;
-        if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, layer_blob_bytes_[(size_t) l]);
+        const auto r = file_advice_range(pairs[i].first, pairs[i].second);
+        if (r.first == nullptr) continue;
+        ranges[count++] = {r.first, r.second};
+        if (count == kAdviceRanges) {
+            issue_advice(ranges, count);
+            count = 0;
+        }
     }
+    if (count != 0) issue_advice(ranges, count);
     return true;
 }
 
@@ -1355,42 +1397,78 @@ const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) co
 // A helper thread issues the read-ahead so the caller never waits on the kernel.  The queue is bounded; a request
 // that does not fit is dropped (the pages are then read on first touch, as without the advice).
 struct FileExpertSource::AdviseWorker {
-    explicit AdviseWorker(const FileExpertSource* s) : src(s), th([this] { run(); }) {}
+    AdviseWorker() : th([this] { run(); }) {}
     ~AdviseWorker() {
-        { std::lock_guard<std::mutex> g(mu); stop = true; }
-        cv.notify_one();
+        { std::lock_guard<std::mutex> g(mu); stop = true; q.clear(); }
+        cv.notify_all();
         th.join();
     }
     void run() {
-        std::vector<std::pair<int32_t, int32_t>> batch;
+        std::vector<AdviceRange> batch;
         for (;;) {
             {
                 std::unique_lock<std::mutex> g(mu);
                 cv.wait(g, [this] { return stop || !q.empty(); });
-                if (q.empty()) return;
+                if (stop) return;
                 batch.swap(q);
+                busy = true;
             }
-            (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
+            issue_advice(batch.data(), batch.size());
             batch.clear();
+            {
+                std::lock_guard<std::mutex> g(mu);
+                busy = false;
+            }
+            cv.notify_all();
         }
     }
+    // Called by close after the model's request producers have stopped. Drop hints that are no longer
+    // useful and wait for the OS call using this view, without stopping the worker on a later reopen.
+    void discard_and_wait() {
+        std::unique_lock<std::mutex> g(mu);
+        q.clear();
+        cv.wait(g, [this] { return !busy; });
+    }
     static constexpr size_t kMaxQueued = 512;
-    const FileExpertSource* src;
     std::mutex mu;
     std::condition_variable cv;
-    std::vector<std::pair<int32_t, int32_t>> q;
-    bool stop = false;
+    std::vector<AdviceRange> q;
+    bool busy = false, stop = false;
     std::thread th;
 };
 
+void FileExpertSource::drain_advice() {
+    if (advise_worker_) advise_worker_->discard_and_wait();
+}
+
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
-    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
+    if (ids == nullptr || layer < 0 || layer >= n_layers_) return;
+    queue_advice(layer, ids, nullptr, n);
+}
+
+void FileExpertSource::advise_cpu_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
+    if (pairs == nullptr) return;
+    queue_advice(0, nullptr, pairs, n);
+}
+
+void FileExpertSource::queue_advice(int64_t layer, const int32_t* ids,
+                                    const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
+    if (base_ == nullptr || n <= 0 || n > (int64_t) AdviseWorker::kMaxQueued ||
+        !basalt::platform::read_ahead_enabled()) return;
+    AdviceRange ranges[AdviseWorker::kMaxQueued];
+    size_t count = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const auto r = pairs != nullptr ? file_advice_range(pairs[i].first, pairs[i].second)
+                                        : file_advice_range(layer, ids[i]);
+        if (r.first != nullptr) ranges[count++] = {r.first, r.second};
+    }
+    if (count == 0) return;
+    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker); });
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);
-        if (w.q.size() + (size_t) n > AdviseWorker::kMaxQueued) return;
-        for (int64_t i = 0; i < n; ++i) w.q.emplace_back((int32_t) layer, ids[i]);
+        if (w.q.size() + count > AdviseWorker::kMaxQueued) return;
+        w.q.insert(w.q.end(), ranges, ranges + count);
     }
     w.cv.notify_one();
 }

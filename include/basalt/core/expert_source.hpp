@@ -387,6 +387,8 @@ public:
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
+    /// Queue file advice for selected experts from several layers, without waiting for the storage.
+    void advise_cpu_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
@@ -401,6 +403,10 @@ private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     mutable std::once_flag advise_once_;
+    std::pair<const void*, uint64_t> file_advice_range(int64_t layer, int64_t expert) const;
+    void queue_advice(int64_t layer, const int32_t* ids,
+                      const std::pair<int32_t, int32_t>* pairs, int64_t n) const;
+    void drain_advice();
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;

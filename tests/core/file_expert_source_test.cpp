@@ -1,4 +1,5 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -138,6 +139,14 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    const std::pair<int32_t, int32_t> advice[] = {{0, 0}, {1, 2}, {-1, 0}, {0, 3}, {1, 2}};
+    require(source.advise_pairs(advice, 5), "mapped range advice failed");
+    require(source.advise_pairs(nullptr, 0), "empty advice failed");
+    require(source.reads() == 4, "advice changed logical read counters");
+    const int32_t ids[] = {0, 1, 2, -1, 3};
+    source.advise_cpu(0, ids, 5);
+    source.advise_cpu_pairs(advice, 5);
+    // close/reopen while there may still be queued ranges; the old view must be drained first.
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -145,6 +154,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu_pairs(advice, 5);
     source.close();
 }
 
@@ -585,6 +595,7 @@ void test_host_memory_namespaced() {
 }  // namespace
 
 int main() {
+    basalt::core::diagnostics().exp["expert_batch_advice"] = 1;
     try {
         test_home_regions();
         test_complement_plan();

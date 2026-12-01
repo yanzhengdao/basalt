@@ -485,6 +485,15 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
+        // Cold incoming experts will otherwise fault while the next round copies them to the card.
+        // Ask for their mapped ranges now, beside the eviction and MTP work; keep the copy/land order.
+        static const bool batch_advice = basalt::core::exp_flag("expert_batch_advice", 0) != 0;
+        if (batch_advice && !multi_gpu && !peer.valid() && xpeers.empty() && o.batch == 0) {
+            std::vector<std::pair<int32_t, int32_t>> cold;
+            for (const XSwap& x : xq)
+                if (!x.p2p && !src.has_resident(x.layer, x.in)) cold.emplace_back(x.layer, x.in);
+            if (!cold.empty()) src.advise_cpu_pairs(cold.data(), (int64_t) cold.size());
+        }
     }
     for (float& v : drive.d.usage) v *= fast_decay;
     return true;
