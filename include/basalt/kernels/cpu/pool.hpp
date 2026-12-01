@@ -22,6 +22,7 @@
 
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/ready_order.hpp"
 #include "basalt/platform/cpu.hpp"
 
 #include <atomic>
@@ -223,6 +224,7 @@ private:
     void wait_done(int n);
     /// The wait of a fused batch's down part for its expert's quantized intermediate, bounded the same way.
     void wait_ready(int e);
+    int wait_down_expert(int order);
     /// After a stall was logged: release the GPU's waits, then stop the process.
     [[noreturn]] static void stalled();
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
@@ -284,6 +286,9 @@ private:
         std::atomic<int> ready{0};
     };
     std::unique_ptr<FusedExpert[]> fused_;
+    // Opt-in for the flat native batch only. Down claims retain their epoch and row-part count.
+    bool ready_down_ = false;
+    detail::ReadyOrder<kMaxSplitMulti> down_order_;
     // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
     // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
     int n_groups_ = 0;

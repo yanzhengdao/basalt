@@ -121,6 +121,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    ready_down_ = basalt::core::exp_flag("native_ready_down", 0) != 0;
     if (basalt::core::exp_flag("cpu_stage_timing") == 1.0)
         stage_threads_.reset(new StageThread[(size_t) n_ + 1]);
     threads_.reserve((size_t) n_);
@@ -282,6 +283,22 @@ void ExpertPool::wait_ready(int e) {
                                  "(%u of %d tasks done, %u of %d workers parked) - stopping the engine so the server can "
                                  "start it again",
                          e, done_.load(), njobs_, parked_.load(), n_);
+            stalled();
+        }
+    }
+}
+
+int ExpertPool::wait_down_expert(int order) {
+    const int ready = down_order_.at(order);
+    if (ready >= 0) return ready;
+    StallClock clock;
+    for (;;) {
+        const int e = down_order_.at(order);
+        if (e >= 0) return e;
+        basalt::platform::cpu_relax();
+        if (clock.expired(done_.load(std::memory_order_relaxed))) {
+            basalt::log::error("basalt", "the CPU expert pool stalled waiting for ready down expert %d (%u of %d tasks done)",
+                               order, done_.load(), njobs_);
             stalled();
         }
     }
@@ -487,9 +504,24 @@ void ExpertPool::native_task(int id, int i) {
                 ++stats->quant_tasks;
             } else native_quantize(e);
             fe.ready.store(1, std::memory_order_release);
+            if (ready_down_ && !down_order_.publish(e, n)) {
+                basalt::log::error("basalt", "expert pool: duplicate ready-down publication");
+                std::abort();
+            }
         }
     } else {
-        const int k = i - n * pg, e = k / pd, part = k % pd;
+        const int k = i - n * pg, part = k % pd;
+        int e = k / pd;
+        if (ready_down_) {
+            // The slot becomes visible only once this expert's intermediate is ready.
+            // A successful epoch claim owns this task until done_, so the order cannot be reset meanwhile.
+            if constexpr (Timed) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool waiting = down_order_.at(e) < 0;
+                e = wait_down_expert(e);
+                if (waiting) { stats->ready_ns += elapsed(t0); ++stats->ready_tasks; }
+            } else e = wait_down_expert(e);
+        }
         const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
         // every gate/up task is claimed before any down task, so this waits only for tasks already running;
         // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
@@ -683,6 +715,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // The share of tasks follows the share of bytes of the two projections.
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
     fused_n_ = nb;
+    if (ready_down_) down_order_.reset(nb);
     fused_tail_ = threads;
     fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));

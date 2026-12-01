@@ -131,7 +131,13 @@ double now_ms() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
+    bool bench = false, ready_down = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (arg == "--bench") bench = true;
+        else if (arg == "--ready-down") ready_down = true;
+    }
+    if (ready_down) basalt::core::diagnostics().exp["native_ready_down"] = 1;
     if (!cpu::cpu_avx2_ok()) {
         std::printf("pool_native_test SKIPPED: this CPU lacks AVX2\n");
         return 0;
