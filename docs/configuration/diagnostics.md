@@ -97,6 +97,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 - `concur9_logit_hash=1`: print a hash of each accepted row's head logits on stderr.
 - `spec_log=1`: with `--draft-log`, also write each row's target distribution.
+- `qfn_redundant_work=1`: experimental Flash-Next accepted-prefix MTP catch-up, bounded solo adaptive ranking, and device-planned file read-ahead only for CPU misses not already in RAM. Compare with the flag absent; greedy identity and hardware timing still need validation.
 - `host_ev=1`: print GPU time per window's verify, commit and draft, and the idle gap.
 - `decode_window_tokens=256`: local development diagnostic, off by default. At each completed solo decode window,
   print an interval once at least N generated tokens have accumulated (1..65536; 0 disables it), and any nonempty

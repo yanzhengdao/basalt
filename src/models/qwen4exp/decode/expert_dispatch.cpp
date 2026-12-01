@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -51,6 +52,23 @@ static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
         if (!seen) want[m++] = e;
     }
     if (m > 0) d.src->advise_cpu(d.layers, want, m);
+}
+
+// The device's plan is authoritative for this window, even while a promotion is landing.
+// RAM-resident experts need no queued file advice. The worker still rechecks residency.
+static void advise_planned_cpu(ExpertDispatch& d, const int32_t* ids, const int32_t* kind, int64_t n) {
+    int32_t want[128];
+    int64_t m = 0;
+    for (int64_t i = 0; i < n && m < 128; ++i) {
+        const int32_t e = ids[i];
+        if (kind[i] >= 0 || e < 0 || e >= d.n_expert) continue;
+        if (std::find(want, want + m, e) != want + m) continue;
+        want[m++] = e;
+    }
+    int64_t files = 0;
+    for (int64_t i = 0; i < m; ++i)
+        if (d.src->resident_blob(d.layers, want[i]) == nullptr) want[files++] = want[i];
+    if (files > 0) d.src->advise_cpu(d.layers, want, files);
 }
 
 void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*, int64_t n_embd, int64_t, float*) {
@@ -110,10 +128,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
+    static const bool reduce_work = basalt::core::exp_flag("qfn_redundant_work", 0) != 0;
+    if (ext && reduce_work)
+        advise_planned_cpu(d, ids, d.plan->ext_kind, n);
+    else
+        advise_routed(d, ids, n);
     if (ext) {
         for (int64_t i = 0; i < n; ++i) kind[i] = d.plan->ext_kind[i];
     } else if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {

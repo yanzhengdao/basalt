@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "rank_prefix.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -189,8 +190,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
         // residents to choose from, a missing expert is a candidate at a lower count.  An expert the peer tier
         // holds ranks lower by the promotion margin, as in the per-layer rounds, and the resident it replaces
         // takes its peer slot.
-        struct Ent { float u; int32_t rank, layer, e; };
-        std::vector<Ent> cand, vict;
+        std::vector<detail::RankEntry> cand, vict;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const float* u = drive.d.usage.data() + l * g.n_expert;
             const int32_t* r = host_res.data() + l * g.n_expert;
@@ -202,14 +202,20 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
             }
         }
         if (cand.empty() || vict.empty()) return;
-        auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
-        std::sort(cand.begin(), cand.end(), [&](const Ent& a, const Ent& b) {
-            return a.u != b.u ? a.u > b.u : key(a) < key(b);
-        });
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
-            return a.u != b.u ? a.u < b.u : key(a) > key(b);
-        });
+        size_t limit = std::min(cand.size(), vict.size());
+        // A solo fast round consumes at most its boosted share. Retain enough to make the same saturation
+        // decision even when the no-boost experiment is active. Peer rounds can consume candidates farther down.
+        static const bool reduce_work = basalt::core::exp_flag("qfn_redundant_work", 0) != 0;
+        if (adapt_fast && !multi_gpu && !peer.valid() && xpeers.empty() && o.batch == 0 && reduce_work) {
+            const bool no_boost = basalt::core::exp_flag("adapt_no_boost", 0) != 0;
+            const size_t base = (size_t) o.adapt_swaps;
+            limit = std::min(limit, base * (size_t) (no_boost ? kSatRatio : std::max<size_t>(kSatRatio, kSatBoost)));
+        }
+        const size_t nc = reduce_work ? detail::rank_prefix(cand, vict, limit) : limit;
+        if (!reduce_work) {
+            std::sort(cand.begin(), cand.end(), detail::hotter);
+            std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), detail::colder);
+        }
         for (size_t i = 0; i < nc; ++i) {
             if (cand[i].u < vict[i].u + 1.5f) break;
             swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
@@ -256,8 +262,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
 // Up to `room` more swaps over every layer: CPU-tier experts routed about once lately (a count from once_bar up to the
 // main ranking's floor), each against a resident expert at least once_bar below it that no swap of the round takes
 void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
-    struct Ent { float u; int32_t rank, layer, e; };
-    std::vector<Ent> cand, vict;
+    std::vector<detail::RankEntry> cand, vict;
     std::vector<uint8_t> taken(host_res.size(), 0);
     for (const Swap& s : swaps) taken[(size_t) s.lout * g.n_expert + s.out] = 1;
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -272,15 +277,14 @@ void QfnRuntime::rank_once(std::vector<Swap>& swaps, size_t room) {
             }
         }
     }
-    const size_t nc = std::min(room, std::min(cand.size(), vict.size()));
+    static const bool reduce_work = basalt::core::exp_flag("qfn_redundant_work", 0) != 0;
+    const size_t nc = reduce_work ? detail::rank_prefix(cand, vict, room) :
+                                    std::min(room, std::min(cand.size(), vict.size()));
     if (nc == 0) return;
-    auto key = [](const Ent& x) { return std::make_tuple(x.rank, x.layer, x.e); };
-    std::sort(cand.begin(), cand.end(), [&](const Ent& a, const Ent& b) {
-        return a.u != b.u ? a.u > b.u : key(a) < key(b);
-    });
-    std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
-        return a.u != b.u ? a.u < b.u : key(a) > key(b);
-    });
+    if (!reduce_work) {
+        std::sort(cand.begin(), cand.end(), detail::hotter);
+        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), detail::colder);
+    }
     for (size_t i = 0; i < nc; ++i) {
         if (cand[i].u < vict[i].u + once_bar) break;
         swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});

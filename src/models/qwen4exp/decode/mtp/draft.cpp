@@ -39,6 +39,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         tier_ = tier2_recent_ > 0 ? 1 : 0;
         if (tier2_recent_ > 0) --tier2_recent_;
     }
+    // Keep the original cell accounting and vocabulary-tier observation above. Only the committed prefix
+    // can be read by the next draft; the rejected cells are overwritten before they can become visible.
+    static const bool reduce_work = basalt::core::exp_flag("qfn_redundant_work", 0) != 0;
+    if (reduce_work) T = a + 1;
     // the chain in one graph (falls back to the graphs below for good if it cannot be built)
     const bool cond = !cond_off_ && max_steps > 1 && capture_cond(T, max_steps);
     if (!cond) {
