@@ -13,6 +13,7 @@
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -228,7 +229,9 @@ void PromptPath::use(int s) {
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    const int cap = prompt_plan::diagnostic_cap();
+    const bool trial = cap > 0 && m_.tier()->peers().empty() && m_.experts()->off_card();
+    if (!began_) fit_ = trial ? cap : kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
@@ -267,8 +270,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
-    uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+    const auto target = [&] { return most > 0 ? prompt_plan::extras(rows, rows_, pass_limit(), trial) : 0; };
+    int extra_chunks = target();
     for (int round = 0;; ++round) {
+        const uint64_t extra = (uint64_t) extra_chunks * rows_ * pass_row_bytes(g);
         const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
@@ -289,7 +294,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
-            extra = 0;
+            if (trial && extra_chunks <= 2 && rows_ > kMinChunk) {
+                const int half = std::max(kMinChunk, rows_ / 2);
+                const int more = prompt_plan::extras(rows, half, pass_limit(), true);
+                const uint64_t smaller = work_bytes(half) + kMargin;
+                const uint64_t budget = smaller + (uint64_t) more * half * pass_row_bytes(g) + 2 * (uint64_t) most * slot;
+                // The failed request was for 1 + extra_chunks, so at most extra_chunks fit at this width.
+                if (prompt_plan::prefer_narrow(rows, rows_, extra_chunks, half, more + 1, avail, budget)) {
+                    rows_ = fit_ = half;
+                    own = smaller;
+                    extra_chunks = more;
+                    round = -1;
+                    continue;
+                }
+            }
+            extra_chunks = prompt_plan::retry(extra_chunks, trial);
             round = -1;
             continue;
         }
@@ -298,6 +317,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
+            if (trial) extra_chunks = target();   // a narrower chunk can leave room for several streams again
             round = -1;
             continue;
         }
@@ -354,6 +374,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         pass_streams_.push_back(sb);
         pass_io_.push_back(io);
     }
+    if (trial)
+        basalt::log::info("basalt mistral5", "prompt trial: requested %d rows, cap %d, width %d, target %d, capacity %d chunks",
+                          rows, cap, rows_, target() + 1, pass_cap());
     if (pass_cap() > 1)
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);

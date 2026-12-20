@@ -2,11 +2,13 @@
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_plan.hpp"
 
 #include "pretok_cased.hpp"
 
@@ -75,7 +77,16 @@ public:
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     // --draft-vocab: the MTP head's tokens
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int& code) const override {
+        if (row.id == model::Flag::diag_prompt_chunk) {
+            if (!prompt_plan::valid_cap(value.number)) {
+                basalt::log::error("basalt mistral5", "--diag-prompt-chunk needs a multiple of 512 from 512 to 4096");
+                code = 2;
+            } else {
+                prompt_plan::diagnostic_cap() = (int) value.number;
+            }
+            return true;
+        }
         if (row.id != model::Flag::draft_vocab) return false;
         draft_vocab_file() = value.text;
         return true;
