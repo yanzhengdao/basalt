@@ -9,7 +9,7 @@ set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CU
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/prompt.cpp src/models/mistral5/experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
-  src/models/mistral5/session_prompt.cpp
+  src/models/mistral5/session_prompt.cpp src/models/mistral5/prompt_file.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -19,6 +19,10 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session 
 if(BUILD_TESTING)
   add_executable(mistral5_prompt_plan_test src/models/mistral5/prompt_plan_test.cpp)
   basalt_cpu_test(NAME mistral5_prompt_plan_test COMMAND mistral5_prompt_plan_test)
+  add_executable(mistral5_prompt_file_test src/models/mistral5/prompt_file_test.cpp)
+  target_link_libraries(mistral5_prompt_file_test PRIVATE model_mistral5)
+  basalt_gpu_test(NAME mistral5_prompt_file_test COMMAND mistral5_prompt_file_test)
+  set_tests_properties(mistral5_prompt_file_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

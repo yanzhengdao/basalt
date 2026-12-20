@@ -19,6 +19,8 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <stdexcept>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -235,6 +237,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
+    timing_ = Timing{};
+    timing_.active = trial || (prompt_plan::diagnostic_file() && m_.tier()->peers().empty());
+    if (timing_.active) timing_.begin = Clock::now();
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
@@ -383,6 +388,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
+    bool try_file = prompt_plan::diagnostic_file() && m_.tier()->peers().empty() && !file_ && !m_.pack().experts_range.held;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -424,6 +430,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                         ++ready;
                     }
                 }
+                if (x.host && !x.batch && !src.peer) {
+                    if (try_file) {
+                        try_file = false;
+                        auto reader = std::make_unique<PromptFile>();
+                        std::string why;
+                        if (reader->open(m_.pack().experts_range.path, slot, why)) {
+                            basalt::log::info("basalt mistral5", "prompt file: batched, %llu MiB pinned, %s",
+                                              (unsigned long long) (reader->pinned_bytes() >> 20),
+                                              reader->unbuffered() ? "unbuffered" : "through file cache");
+                            file_ = std::move(reader);
+                        } else {
+                            basalt::log::warn("basalt mistral5", "prompt file: mapped fallback: %s", why.c_str());
+                        }
+                    }
+                    if (file_) x.file_off = tier->blob_off_at(l, e);
+                }
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
@@ -448,6 +470,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    if (timing_.active) timing_.prepared = Clock::now();
     began_ = true;
     return true;
 }
@@ -456,8 +479,21 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
     cudaStreamSynchronize(st);
+    const auto finished = timing_.active ? Clock::now() : Clock::time_point{};
     free_all();
-    return restore_tier(st, err);
+    const bool ok = restore_tier(st, err);
+    if (timing_.active) {
+        const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        const auto& f = timing_.file;
+        basalt::log::info("basalt mistral5",
+                          "prompt timing: %d passes, setup %.1f ms, active %.1f ms, release+restore %.1f ms; "
+                          "mapped %llu MiB (submit %.1f ms), batched %llu MiB (%d batches, read wait %.1f ms, reuse wait %.1f ms)",
+                          timing_.passes, ms(timing_.prepared - timing_.begin), ms(finished - timing_.prepared),
+                          ms(Clock::now() - finished), (unsigned long long) (timing_.mapped_bytes >> 20), timing_.mapped_ms,
+                          (unsigned long long) (f.bytes >> 20), f.batches, f.read_ms, f.reuse_ms);
+        timing_.active = false;
+    }
+    return ok;
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -519,6 +555,7 @@ void PromptPath::issue(int l, int rows) {
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
     }
+    if (file_) file_jobs_.clear();
     const auto queue = [&](int half, const Staged& x) {
         batch_dst_.push_back(staging_ + ((size_t) half * stage_n_ + x.k) * slot);
         batch_src_.push_back(x.host);
@@ -532,7 +569,16 @@ void PromptPath::issue(int l, int rows) {
             queue(b, x);
         } else {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
-            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+            if (file_) {
+                file_jobs_.push_back({x.file_off, x.bytes, to});
+            } else {
+                const auto submitted = timing_.active ? Clock::now() : Clock::time_point{};
+                cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+                if (timing_.active) {
+                    timing_.mapped_bytes += x.bytes;
+                    timing_.mapped_ms += std::chrono::duration<double, std::milli>(Clock::now() - submitted).count();
+                }
+            }
         }
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
@@ -547,6 +593,11 @@ void PromptPath::issue(int l, int rows) {
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (file_ && !file_jobs_.empty()) {
+        std::string why;
+        if (!file_->copy(file_jobs_, copy_, timing_.file, why))
+            throw std::runtime_error("mistral5 prompt file, layer " + std::to_string(l) + ": " + why);
+    }
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
@@ -584,6 +635,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 }
 
 void PromptPath::start(cudaStream_t st) {
+    if (timing_.active) ++timing_.passes;
     first_pending_ = staging_ && m_.geo().n_moe > 0;
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers

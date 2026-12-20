@@ -78,6 +78,10 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     // --draft-vocab: the MTP head's tokens
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int& code) const override {
+        if (row.id == model::Flag::diag_prompt_file) {
+            prompt_plan::diagnostic_file() = true;
+            return true;
+        }
         if (row.id == model::Flag::diag_prompt_chunk) {
             if (!prompt_plan::valid_cap(value.number)) {
                 basalt::log::error("basalt mistral5", "--diag-prompt-chunk needs a multiple of 512 from 512 to 4096");

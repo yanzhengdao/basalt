@@ -10,9 +10,11 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_file.hpp"
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -155,6 +157,7 @@ private:
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
+        uint64_t file_off = 0;    // absolute pack offset for the batched file path
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
@@ -170,6 +173,17 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    std::unique_ptr<PromptFile> file_;
+    std::vector<PromptFile::Copy> file_jobs_;
+    using Clock = std::chrono::steady_clock;
+    struct Timing {
+        bool active = false;
+        Clock::time_point begin, prepared;
+        int passes = 0;
+        uint64_t mapped_bytes = 0;
+        double mapped_ms = 0;
+        PromptFile::Stats file;
+    } timing_;
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand

@@ -107,6 +107,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     } catch (const std::exception& e) {
         prompt_->hold(false);
         err = e.what();
+        if (prompt_plan::diagnostic_file()) {
+            // A failed pack read can leave partial staging and a loan. Discard both before another request.
+            std::string why;
+            if (!prompt_->end(stream_, why)) err += "; restoring expert tier: " + why;
+        }
         return false;
     }
     win_pos_ = pos0 + rows;

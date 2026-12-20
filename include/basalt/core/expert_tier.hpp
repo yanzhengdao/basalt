@@ -352,6 +352,8 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// Absolute offset in the pack for a staged read, using the same layout as the RAM tier.
+    uint64_t blob_off_at(int layer, int e) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
@@ -519,10 +521,9 @@ private:
     bool has_per_expert(int layer) const;
     /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.
     uint64_t layer_bytes(int layer) const;
-    /// The blob's exact bytes, relative offset inside the layer, and absolute offset in the pack file.
+    /// The blob's exact bytes and relative offset inside the layer.
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
-    uint64_t blob_off_at(int layer, int e) const;
     /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
     uint8_t* ram_ptr(int layer, int e) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).

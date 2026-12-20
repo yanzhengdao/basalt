@@ -15,6 +15,11 @@ inline int& diagnostic_cap() {
     return cap;
 }
 
+inline bool& diagnostic_file() {
+    static bool enabled = false;
+    return enabled;
+}
+
 // The stock limit sizes the outer read in full-width chunks. Smaller chunks can share
 // a layer's staged experts without growing that read. Budget at most seven extra streams.
 constexpr int extras(int rows, int width, int stock_limit, bool trial) {
