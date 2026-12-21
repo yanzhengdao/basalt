@@ -1,4 +1,4 @@
-// Single-card prompt reads for experts that have no resident copy.
+// Single-card prompt staging for file-only and pageable RAM experts.
 #pragma once
 
 #include "basalt/core/file_reads.hpp"
@@ -16,11 +16,13 @@ public:
     struct Copy {
         uint64_t off, bytes;
         uint8_t* dst;
+        const uint8_t* ram = nullptr;  // non-null: stage the resident bytes, not the original pack
     };
     struct Stats {
         uint64_t bytes = 0;
+        uint64_t ram_bytes = 0;
         int batches = 0;
-        double read_ms = 0, reuse_ms = 0;
+        double read_ms = 0, reuse_ms = 0, ram_ms = 0;
     };
 
     PromptFile() = default;

@@ -432,6 +432,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             }
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
+                x.resident = src.pinned != nullptr;
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
@@ -476,7 +477,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                             basalt::log::warn("basalt mistral5", "prompt file: mapped fallback: %s", why.c_str());
                         }
                     }
-                    if (file_) x.file_off = tier->blob_off_at(l, e);
+                    if (file_ && !x.resident) x.file_off = tier->blob_off_at(l, e);
                 }
                 ram_[(size_t) l].push_back(x);
             }
@@ -519,10 +520,12 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
         const auto& f = timing_.file;
         basalt::log::info("basalt mistral5",
                           "prompt timing: %d passes, setup %.1f ms, active %.1f ms, release+restore %.1f ms; "
-                          "mapped %llu MiB (submit %.1f ms), batched %llu MiB (%d batches, read wait %.1f ms, reuse wait %.1f ms)",
+                          "mapped %llu MiB (submit %.1f ms), batched %llu MiB (%d file batches, read wait %.1f ms, reuse wait %.1f ms), "
+                          "pageable RAM %llu MiB (copy %.1f ms)",
                           timing_.passes, ms(timing_.prepared - timing_.begin), ms(finished - timing_.prepared),
                           ms(Clock::now() - finished), (unsigned long long) (timing_.mapped_bytes >> 20), timing_.mapped_ms,
-                          (unsigned long long) (f.bytes >> 20), f.batches, f.read_ms, f.reuse_ms);
+                          (unsigned long long) (f.bytes >> 20), f.batches, f.read_ms, f.reuse_ms,
+                          (unsigned long long) (f.ram_bytes >> 20), f.ram_ms);
         timing_.active = false;
     }
     return ok;
@@ -602,7 +605,8 @@ void PromptPath::issue(int l, int rows) {
         } else {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             if (file_) {
-                file_jobs_.push_back({x.file_off, x.bytes, to});
+                // A RAM home's bytes may already have been permuted at load time. Never reread the pack for that home.
+                file_jobs_.push_back({x.file_off, x.bytes, to, x.resident ? x.host : nullptr});
             } else {
                 const auto submitted = timing_.active ? Clock::now() : Clock::time_point{};
                 cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);

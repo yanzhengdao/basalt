@@ -41,6 +41,36 @@ bool exercise(const std::string& path, const std::vector<uint8_t>& data, uint8_t
             if (std::memcmp(result.data() + i * kSlot, data.data() + jobs[i].off, kSlot)) return false;
     }
     if (stats.batches != 9 || stats.bytes != 3 * result.size()) return false;
+    // Resident bytes can differ from the pack after load-time layout conversion. Mix them with
+    // real file reads, then use a RAM-only pass. Invalid file offsets must never be dereferenced.
+    std::vector<uint8_t> resident(result.size());
+    for (size_t i = 0; i < resident.size(); ++i)
+        resident[i] = data[13 + i] ^ 0xff;
+    for (bool all_ram : {false, true}) {
+        PromptFile::Stats mixed;
+        std::vector<PromptFile::Copy> jobs;
+        uint64_t file_bytes = 0, ram_bytes = 0;
+        for (size_t i = 0; i < kCount; ++i) {
+            const size_t index = (i * 7 + 1) % kCount;
+            if (all_ram || i % 2 == 0) {
+                jobs.push_back({UINT64_MAX, kSlot, dev + i * kSlot, resident.data() + index * kSlot});
+                ram_bytes += kSlot;
+            } else {
+                jobs.push_back({13 + index * kSlot, kSlot, dev + i * kSlot});
+                file_bytes += kSlot;
+            }
+        }
+        if (!reader.copy(jobs, stream, mixed, err) ||
+            cudaMemcpyAsync(result.data(), dev, result.size(), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess || mixed.bytes != file_bytes || mixed.ram_bytes != ram_bytes ||
+            (all_ram && mixed.batches != 0))
+            return false;
+        for (size_t i = 0; i < kCount; ++i) {
+            const auto& job = jobs[i];
+            if (std::memcmp(result.data() + i * kSlot, job.ram ? job.ram : data.data() + job.off, kSlot))
+                return false;
+        }
+    }
     if (reader.copy({{0, kSlot * 2, dev}}, stream, stats, err)) return false;
     err.clear();
     if (reader.copy({{data.size() - 10, 20, dev}}, stream, stats, err)) return false;

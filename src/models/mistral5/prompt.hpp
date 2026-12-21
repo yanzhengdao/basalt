@@ -166,6 +166,7 @@ private:
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         uint64_t file_off = 0;    // absolute pack offset for the batched file path
+        bool resident = false;    // RAM home, even if CUDA pinning was unavailable
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };

@@ -1,4 +1,4 @@
-// Read one batch while the preceding one moves from page-locked memory to the expert staging slots.
+// Fill one host batch while the preceding one moves to the expert staging slots.
 #include "models/mistral5/prompt_file.hpp"
 
 #include "basalt/platform/file.hpp"
@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -77,23 +78,34 @@ bool PromptFile::copy(const std::vector<Copy>& jobs, cudaStream_t stream, Stats&
         blobs_.clear();
         for (size_t j = 0; j < n; ++j) {
             const Copy& job = jobs[i + j];
-            if (!job.bytes || job.bytes > stride_ || !job.dst || job.off > UINT64_MAX - job.bytes) {
+            if (!job.bytes || job.bytes > stride_ || !job.dst || (!job.ram && job.off > UINT64_MAX - job.bytes)) {
                 err = "invalid expert in prompt file batch";
                 return false;
             }
-            blobs_.push_back({job.off, job.bytes, host_[h] + j * stride_});
+            if (!job.ram) blobs_.push_back({job.off, job.bytes, host_[h] + j * stride_});
         }
-        const auto read = Clock::now();
-        reads_.start(blobs_);
-        if (!reads_.wait(err)) return false;
-        stats.read_ms += elapsed(read);
-        ++stats.batches;
+        if (!blobs_.empty()) reads_.start(blobs_);
+        if (blobs_.size() != n) {
+            const auto ram = Clock::now();
+            for (size_t j = 0; j < n; ++j) {
+                const Copy& job = jobs[i + j];
+                if (job.ram) std::memcpy(host_[h] + j * stride_, job.ram, (size_t) job.bytes);
+            }
+            stats.ram_ms += elapsed(ram);
+        }
+        if (!blobs_.empty()) {
+            const auto waiting = Clock::now();
+            if (!reads_.wait(err)) return false;
+            stats.read_ms += elapsed(waiting);
+            ++stats.batches;
+        }
         cudaError_t rc = cudaSuccess;
         for (size_t j = 0; j < n; ++j) {
-            const auto& b = blobs_[j];
-            rc = cudaMemcpyAsync(jobs[i + j].dst, b.dst, (size_t) b.bytes, cudaMemcpyHostToDevice, stream);
+            const Copy& job = jobs[i + j];
+            rc = cudaMemcpyAsync(job.dst, host_[h] + j * stride_, (size_t) job.bytes, cudaMemcpyHostToDevice, stream);
             if (rc != cudaSuccess) break;
-            stats.bytes += b.bytes;
+            if (job.ram) stats.ram_bytes += job.bytes;
+            else stats.bytes += job.bytes;
         }
         if (rc == cudaSuccess) rc = cudaEventRecord(done_[h], stream);
         if (rc != cudaSuccess) {
