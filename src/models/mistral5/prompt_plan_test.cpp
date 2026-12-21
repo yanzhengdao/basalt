@@ -13,6 +13,8 @@ static_assert(extras(11803, 2048, 3, true) == 5);
 static_assert(extras(11376, 1024, 3, true) == 7);
 static_assert(extras(49152, 2048, 3, true) == 7);
 static_assert(retry(5, false) == 0 && retry(5, true) == 4 && retry(0, true) == 0);
+static_assert(after_shrink(2, 1, false) == 1 && after_shrink(5, 1, true) == 5);
+static_assert(after_shrink(0, 2, false) == 2 && after_shrink(0, 2, true) == 0);
 static_assert(prefer_narrow(11376, 2048, 2, 1024, 8, 100, 100));
 static_assert(!prefer_narrow(11376, 2048, 2, 1024, 8, 99, 100));
 static_assert(!prefer_narrow(4096, 2048, 2, 1024, 4, 100, 100));

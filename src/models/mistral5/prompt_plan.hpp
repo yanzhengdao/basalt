@@ -28,6 +28,8 @@ constexpr int extras(int rows, int width, int stock_limit, bool trial) {
 
 constexpr int retry(int extra, bool trial) { return trial && extra > 0 ? extra - 1 : 0; }
 
+constexpr int after_shrink(int target, int original, bool trial) { return trial ? target : original; }
+
 // With room for at most two wide chunks, switch only if the narrower target
 // already fits and reduces the number of expert sweeps. No speculative loan.
 constexpr bool prefer_narrow(int rows, int wide, int wide_chunks, int narrow, int narrow_chunks,
