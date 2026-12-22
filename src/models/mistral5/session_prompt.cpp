@@ -11,6 +11,7 @@
 #include "models/mistral5/prompt_plan.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -156,8 +157,29 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
+    using Short = prompt_plan::ShortPrefill;
+    using Clock = std::chrono::steady_clock;
+    Short* short_plan = nullptr;
+    auto decision = Short::Path::Stock;
+    int64_t bucket = 0;
+    double window_estimate = 0, chunk_estimate = 0;
+    const int cutoff = chunk_from();
+    if (prompt_plan::diagnostic_short() && r.pos > 0 && r.n_tokens >= Short::kMinRows &&
+        r.n_tokens <= Short::kMaxRows && !prompt_->began() &&
+        prompt_plan::graph_trim_allowed(true, m_.slots(), m_.batch_rows(), !m_.tier()->peers().empty(),
+                                         m_.experts()->off_card(), m_.tier()->frozen())) {
+        bucket = keys_of(r.pos - 1);
+        if (Short::eligible(r.n_tokens, r.pos, bucket, keys_of(r.pos + r.n_tokens - 1))) {
+            short_plan = &short_prefill_[bucket];
+            window_estimate = short_plan->window_estimate(r.n_tokens);
+            chunk_estimate = short_plan->chunk_estimate(r.n_tokens);
+            decision = short_plan->choose(r.n_tokens, cutoff);
+        }
+    }
+    const bool force_windows = decision == Short::Path::Windows;
+    const auto start = short_plan ? Clock::now() : Clock::time_point{};
     std::string err;
-    if (graph_trim_enabled() && r.n_tokens > chunk_from() && !prompt_->began()) {
+    if (graph_trim_enabled() && r.n_tokens > cutoff && !force_windows && !prompt_->began()) {
         bool grew = false;
         if (!reclaim_prompt_graphs(keys_of(r.pos + r.n_tokens - 1), "before prompt", err, grew))
             return {model::Status::Error, "mistral5: " + err};
@@ -173,7 +195,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
-    bool windows = false;
+    bool windows = force_windows;
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
     const int last = r.n_tokens % PromptPath::kMaxChunk;
     // The experimental narrow planner keeps its own balanced passes; the stock planner can use tail rides.
@@ -207,7 +229,21 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
-    if (done == r.n_tokens) stale_ = false;
+    if (done == r.n_tokens) {
+        stale_ = false;
+        if (short_plan) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            const bool intentional = force_windows || r.n_tokens <= cutoff;
+            const bool fallback = !intentional && windows;
+            if (!fallback) short_plan->observe(r.n_tokens, ms, intentional);
+            basalt::log::info("basalt mistral5",
+                "prompt short: bucket %lld, rows %d, %s, estimated windows %.1f ms, chunk %.1f ms, observed %.1f ms",
+                (long long) bucket, r.n_tokens,
+                fallback ? "fallback" : force_windows ? "adaptive windows" : intentional ? "stock windows" :
+                    decision == Short::Path::Probe ? "chunk probe" : "chunk",
+                window_estimate, chunk_estimate, ms);
+        }
+    }
     return {};
 }
 

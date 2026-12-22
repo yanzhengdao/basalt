@@ -44,6 +44,31 @@ int main() {
         draft.size() != 2 || !draft.count((k << 8) | 8)) return 7;
     if (erase_stale_graphs(target, kTargetGraphShift, k) || erase_stale_graphs(draft, kDraftGraphShift, k)) return 8;
 
+    using P = ShortPrefill::Path;
+    ShortPrefill short_read;
+    if (diagnostic_short() || ShortPrefill::eligible(63, 1000, 1024, 1024) ||
+        ShortPrefill::eligible(321, 0, 1024, 1024) ||
+        ShortPrefill::eligible(321, 1000, 1024, 2048) ||
+        ShortPrefill::eligible(1025, 1000, 2048, 2048) ||
+        !ShortPrefill::eligible(321, 1000, 2048, 2048)) return 9;
+    if (short_read.choose(362, 320) != P::Stock) return 10;
+    short_read.observe(300, 3000, true);
+    short_read.observe(362, 4600, false);
+    if (short_read.choose(320, 320) != P::Stock || short_read.choose(362, 320) != P::Windows) return 11;
+    for (int i = 1; i < ShortPrefill::kMaxForced; ++i)
+        if (short_read.choose(362, 320) != P::Windows) return 12;
+    if (short_read.choose(362, 320) != P::Probe) return 13;
+    short_read.observe(362, 1500, false);
+    if (short_read.choose(362, 320) != P::Stock) return 14;
+    short_read.observe(500, 12000, false);
+    if (short_read.choose(500, 320) != P::Windows || short_read.choose(1025, 320) != P::Stock) return 15;
+    short_read.observe(500, -1, false);
+    if (short_read.chunk_ms != 12000 || short_read.chunk_estimate(250) != 6000) return 16;
+    short_read.observe(300, 6000, true);
+    if (short_read.window_ms_per_row != 12.5) return 17;
+    ShortPrefill other_bucket;
+    if (other_bucket.choose(500, 320) != P::Stock) return 18;
+
     if (diagnostic_cap() != 0) return 1;
     for (int rows = 321; rows <= 3 * 16384; ++rows) {
         for (int width = 512; width <= 16384; width += 512) {

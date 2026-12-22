@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -287,6 +288,7 @@ private:
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
+    std::map<int64_t, prompt_plan::ShortPrefill> short_prefill_;  // timing by context bucket, not shared across slots
     bool kv_trimmed_ = false;                // an actual KV shrink, consumed at room restoration
     int64_t backed_ = 0;                      // the positions backed
     int64_t cs_ = 0;                          // the cell stride

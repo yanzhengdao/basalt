@@ -427,6 +427,8 @@ diag-prompt-file.flag = {models = ["mistral5"]}
 diag-prompt-file.doc = {binary = "CLI, serve", text = "Mistral 5 on one GPU: stage file-only and pageable RAM prompt experts through two pinned buffers (at most 64 MiB combined, plus reader scratch). If setup fails, use the original copies. Log prompt timing by source. Omit for the original path."}
 diag-prompt-graphs.flag = {models = ["mistral5"]}
 diag-prompt-graphs.doc = {binary = "CLI, serve", text = "Mistral 5 on one GPU with one slot and off-card experts: retire stale decode and draft CUDA graphs before long prompts and under KV memory pressure, preserving the requested context bucket. Log the change in free memory. Off by default."}
+diag-prompt-short.flag = {models = ["mistral5"]}
+diag-prompt-short.doc = {binary = "CLI, serve", text = "Mistral 5 on one GPU with one slot and off-card experts: learn the cost of short incremental text reads (64 to 1024 rows) by context bucket. For 321 to 1024 rows, choose windows only when measured cost predicts at least 20% savings; periodically probe the chunk path. Log decisions. Off by default; chunk boundaries may affect rounding."}
 diag-rows.flag = {value = "N", type = "int", default = 0, models = ["hy4flash", "ernie55"]}
 diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows."}
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
