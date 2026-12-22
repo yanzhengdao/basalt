@@ -60,10 +60,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
-  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
-  the engine halves its width and tries to fit the extra streams again at that width.
+  of up to 16,384 rows. Up to three chunks share a pass, counting room beside the buffers as allocated. When not all streams
+  fit, the pass retries with one fewer before narrowing the chunk. Each layer stages its experts once per pass; staging
+  must fit in a single block of free or lent memory. Each chunk keeps its residual streams and positions. With other
+  slots idle, the server may read multiple grid chunks per pass; while slots decode, reads retain the grid boundaries.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 
 namespace basalt::models::mistral5 {
 
@@ -15,6 +16,25 @@ inline int pass_chunks(int rows, int chunk, int cap, int tail_rows, int window_r
     // the short slot's chunk is what is left of the pass (at most a full chunk): it has to fit that slot's streams
     if (chunks > cap && std::min(chunk, rows - (chunks - 1) * chunk) > tail_rows) --chunks;
     return chunks;
+}
+
+/// Fit the staging in one block: free memory beside the loan, or the loan itself.
+inline uint64_t staging_need(uint64_t need, uint64_t avail, uint64_t loan, uint64_t floor, uint64_t staging) {
+    const uint64_t beside = avail > loan ? avail - loan : 0;
+    return beside + floor >= staging ? need : std::max(need, beside + staging);
+}
+
+/// The streams that fit beside the buffers as allocated, capped by the rows and pass limit.
+inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {
+    const uint64_t spare = free > held ? free - held : 0;
+    return (int) std::min<uint64_t>({(uint64_t) std::max(1, most), 1 + spare / std::max<uint64_t>(stream, 1),
+                                     (uint64_t) std::max(1, chunks)});
+}
+
+/// The leading partial grid chunk of a read starting at an arbitrary absolute position.
+inline int grid_lead(int64_t pos, int rows, int grid) {
+    const int64_t in = pos % grid;
+    return in == 0 ? 0 : (int) std::min<int64_t>(rows, grid - in);
 }
 
 }  // namespace basalt::models::mistral5

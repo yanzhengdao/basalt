@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -33,6 +34,7 @@ constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kStageRoom = 32 * kMiB;   // the staging's zeroed page and allocation granule
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
@@ -240,6 +242,8 @@ void PromptPath::free_all() {
 
 int PromptPath::pass_limit() const { return kPassChunks; }
 
+int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
+
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
     w_->streams = tail ? tail_streams_ : pass_streams_[(size_t) s];
@@ -247,12 +251,18 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     const int cap = prompt_plan::diagnostic_cap();
     const bool trial = cap > 0 && m_.tier()->peers().empty() && m_.experts()->off_card();
     if (!began_) fit_ = trial ? cap : kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    const auto held = [&] {
+        const int rem = rows % rows_;
+        const int chunks = (rows + rows_ - 1) / rows_ - (ride_ > 0 && rem > 0 && rem <= ride_ ? 1 : 0);
+        return !staging_ || pass_cap() < asked_ || chunks <= asked_;
+    };
+    if (began_ && !aged_ && rows_ >= want && (trial || held())) return true;
     if (began_ && !end(st, err)) return false;
     timing_ = Timing{};
     timing_.active = trial || (prompt_plan::diagnostic_file() && m_.tier()->peers().empty());
@@ -272,6 +282,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!restore_tier(st, err)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
+        room_rows_ = kMaxChunk;
         return true;
     };
     const auto most_off = [&] {
@@ -316,8 +327,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             return false;
         }
         free_b += tier->lent_bytes();
-        const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        const uint64_t staging = 2 * (uint64_t) most * slot;
+        const uint64_t need = staging_need(own + extra + staging, avail, tier->lent_bytes(), tier->free_floor(),
+                                           most > 0 ? staging + kStageRoom : 0);
         if (trial)
             basalt::log::info("basalt mistral5",
                               "prompt trial round: %d, width %d x %d, need %.1f MiB (work %.1f, streams %.1f, staging %.1f), available %.1f, floor %.1f, lent %.1f, off-card %d, %s",
@@ -371,7 +384,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 }
             }
             if (trial) extra_chunks = prompt_plan::retry(extra_chunks, true);
-            else extra = 0;
+            else extra -= std::min<uint64_t>(extra, (uint64_t) rows_ * pass_row_bytes(g));
             round = -1;
             continue;
         }
@@ -396,17 +409,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
+    asked_ = 1;
     if (most > 0 && rows > rows_) {
+        asked_ = whole();
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        const uint64_t held = tier->free_floor() + own - savings() + 2 * (uint64_t) most * slot +
+                              (uint64_t) tail_rows * pass_row_bytes(g);
         free_b += tier->lent_bytes();
-        const uint64_t spare = free_b > need ? free_b - need : 0;
-        pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
-                                        (uint64_t) whole()});
+        pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
@@ -554,12 +568,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     if (timing_.active) timing_.prepared = Clock::now();
     began_ = true;
+    if (!trial) {
+        if (pass_cap() < asked_) room_rows_ = std::max(1, pass_cap() * rows_ / kMaxChunk) * kMaxChunk;
+        else if (asked_ * rows_ > room_rows_) room_rows_ = pass_limit() * kMaxChunk;
+    }
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
-    began_ = false;
+    began_ = aged_ = false;
     cudaStreamSynchronize(st);
     const auto finished = timing_.active ? Clock::now() : Clock::time_point{};
     free_all();

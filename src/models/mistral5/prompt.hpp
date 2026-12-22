@@ -94,6 +94,9 @@ public:
     static constexpr int kTailRides = 4096;
     void ride(int rows) { ride_ = std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
+    void expect(int rows) { expect_ = rows; }
+    int pass_rows() const;
+    void windows_ran() { aged_ = began_; }
     /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
     int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
     /// The most rows the short last chunk of a pass holds (0: there is no stream for it).
@@ -214,6 +217,10 @@ private:
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;
+    int expect_ = 0;
+    int asked_ = 1;
+    bool aged_ = false;
+    int room_rows_ = kPassChunks * kMaxChunk;
     int ride_ = 0;                      // the rows of the read's short last piece (ride())
     bool hold_ = false, first_pending_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
