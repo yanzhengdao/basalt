@@ -30,8 +30,10 @@ constexpr bool graph_trim_allowed(bool requested, int slots, int batch_rows, boo
     return requested && slots == 1 && batch_rows == 0 && !peer && off_card && !frozen;
 }
 
-// Target graphs use keys << 16, draft graphs use keys << 8. Preserve every
+// Target graphs use keys << 17 (bit 16 is residency), draft graphs use keys << 8. Preserve every
 // row/head shape belonging to the next context bucket.
+constexpr unsigned kTargetGraphShift = 17;
+constexpr unsigned kDraftGraphShift = 8;
 constexpr bool stale_graph(uint64_t key, unsigned shift, int64_t keep_keys) {
     return (key >> shift) != static_cast<uint64_t>(keep_keys);
 }

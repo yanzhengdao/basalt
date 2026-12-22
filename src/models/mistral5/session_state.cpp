@@ -34,8 +34,8 @@ bool Session::graph_trim_enabled() const {
 bool Session::reclaim_prompt_graphs(int64_t keep_keys, const char* reason, std::string& err, bool& grew) {
     grew = false;
     if (!graph_trim_enabled() || prompt_->began()) return true;
-    const auto nt = prompt_plan::stale_graph_count(graphs_, 16, keep_keys);
-    const auto nd = prompt_plan::stale_graph_count(ds_.graphs, 8, keep_keys);
+    const auto nt = prompt_plan::stale_graph_count(graphs_, prompt_plan::kTargetGraphShift, keep_keys);
+    const auto nd = prompt_plan::stale_graph_count(ds_.graphs, prompt_plan::kDraftGraphShift, keep_keys);
     if (!nt && !nd) return true;
     const core::OnDevice on(m_.device());
     const auto sync = cudaStreamSynchronize(stream_);
@@ -46,8 +46,8 @@ bool Session::reclaim_prompt_graphs(int64_t keep_keys, const char* reason, std::
     size_t before = 0, after = 0, total = 0;
     const bool measured_before = core::gpu_mem_info(&before, &total) == cudaSuccess;
     if (!measured_before) (void) cudaGetLastError();
-    prompt_plan::erase_stale_graphs(graphs_, 16, keep_keys);
-    prompt_plan::erase_stale_graphs(ds_.graphs, 8, keep_keys);
+    prompt_plan::erase_stale_graphs(graphs_, prompt_plan::kTargetGraphShift, keep_keys);
+    prompt_plan::erase_stale_graphs(ds_.graphs, prompt_plan::kDraftGraphShift, keep_keys);
     // The CUDA graph allocator may retain freed pages until explicitly trimmed.
     const auto trim = cudaDeviceGraphMemTrim(m_.device());
     if (trim != cudaSuccess) {
