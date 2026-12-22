@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::models::mistral5::prompt_plan {
@@ -18,6 +19,43 @@ inline int& diagnostic_cap() {
 inline bool& diagnostic_file() {
     static bool enabled = false;
     return enabled;
+}
+
+inline bool& diagnostic_graphs() {
+    static bool enabled = false;
+    return enabled;
+}
+
+constexpr bool graph_trim_allowed(bool requested, int slots, int batch_rows, bool peer, bool off_card, bool frozen) {
+    return requested && slots == 1 && batch_rows == 0 && !peer && off_card && !frozen;
+}
+
+// Target graphs use keys << 16, draft graphs use keys << 8. Preserve every
+// row/head shape belonging to the next context bucket.
+constexpr bool stale_graph(uint64_t key, unsigned shift, int64_t keep_keys) {
+    return (key >> shift) != static_cast<uint64_t>(keep_keys);
+}
+
+template<class Graphs>
+std::size_t stale_graph_count(const Graphs& graphs, unsigned shift, int64_t keep_keys) {
+    std::size_t count = 0;
+    for (const auto& entry : graphs)
+        if (stale_graph(entry.first, shift, keep_keys)) ++count;
+    return count;
+}
+
+template<class Graphs>
+std::size_t erase_stale_graphs(Graphs& graphs, unsigned shift, int64_t keep_keys) {
+    std::size_t count = 0;
+    for (auto it = graphs.begin(); it != graphs.end();) {
+        if (stale_graph(it->first, shift, keep_keys)) {
+            it = graphs.erase(it);
+            ++count;
+        } else {
+            ++it;
+        }
+    }
+    return count;
 }
 
 // The stock limit sizes the outer read in full-width chunks. Smaller chunks can share

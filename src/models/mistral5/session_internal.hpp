@@ -233,6 +233,8 @@ private:
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
     int64_t keys_of(int64_t last) const;
+    bool graph_trim_enabled() const;
+    bool reclaim_prompt_graphs(int64_t keep_keys, const char* reason, std::string& err, bool& grew);
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
@@ -279,6 +281,7 @@ private:
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
+    bool kv_trimmed_ = false;                // an actual KV shrink, consumed at room restoration
     int64_t backed_ = 0;                      // the positions backed
     int64_t cs_ = 0;                          // the cell stride
     uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_

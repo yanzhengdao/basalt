@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 2a6fd88688af6f98ddd1b0b20f54a68e5aa84e43d52d10e4c8e2bf3cce8f5cde
+// table sha256 ab11cb1839c327a53094c86b15b856ba53e2afe005c26696939be357b6685fc0
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -44,6 +44,7 @@ BASALT_FLAG(diag_logits, "--diag-logits", String, true, false, 0x0, 0x0, 0, "", 
 BASALT_FLAG(diag_main_card_bits, "--diag-main-card-bits", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_prompt_chunk, "--diag-prompt-chunk", Int, false, false, 0x200, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_prompt_file, "--diag-prompt-file", Switch, false, false, 0x200, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_prompt_graphs, "--diag-prompt-graphs", Switch, false, false, 0x200, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")

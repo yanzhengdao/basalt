@@ -4,6 +4,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/prompt_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
@@ -20,6 +21,50 @@ namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+}
+
+bool Session::graph_trim_enabled() const {
+    if (!prompt_plan::diagnostic_graphs()) return false;
+    const auto* t = m_.tier();
+    const auto* ex = m_.experts();
+    return t && ex && prompt_plan::graph_trim_allowed(true, m_.slots(), m_.batch_rows(),
+                                                      !t->peers().empty(), ex->off_card(), t->frozen());
+}
+
+bool Session::reclaim_prompt_graphs(int64_t keep_keys, const char* reason, std::string& err, bool& grew) {
+    grew = false;
+    if (!graph_trim_enabled() || prompt_->began()) return true;
+    const auto nt = prompt_plan::stale_graph_count(graphs_, 16, keep_keys);
+    const auto nd = prompt_plan::stale_graph_count(ds_.graphs, 8, keep_keys);
+    if (!nt && !nd) return true;
+    const core::OnDevice on(m_.device());
+    const auto sync = cudaStreamSynchronize(stream_);
+    if (sync != cudaSuccess) {
+        err = std::string("cannot retire the prompt's old graphs: ") + cudaGetErrorString(sync);
+        return false;
+    }
+    size_t before = 0, after = 0, total = 0;
+    const bool measured_before = core::gpu_mem_info(&before, &total) == cudaSuccess;
+    if (!measured_before) (void) cudaGetLastError();
+    prompt_plan::erase_stale_graphs(graphs_, 16, keep_keys);
+    prompt_plan::erase_stale_graphs(ds_.graphs, 8, keep_keys);
+    // The CUDA graph allocator may retain freed pages until explicitly trimmed.
+    const auto trim = cudaDeviceGraphMemTrim(m_.device());
+    if (trim != cudaSuccess) {
+        basalt::log::warn("basalt mistral5", "prompt graphs: device trim: %s", cudaGetErrorString(trim));
+        (void) cudaGetLastError();
+    }
+    const bool measured_after = core::gpu_mem_info(&after, &total) == cudaSuccess;
+    if (!measured_after) (void) cudaGetLastError();
+    grew = measured_before && measured_after && after > before;
+    if (measured_before && measured_after)
+        basalt::log::info("basalt mistral5", "prompt graphs: %s, keep keys %lld, retired %zu target and %zu draft, free %.1f -> %.1f MiB (delta %+.1f)",
+                          reason, (long long) keep_keys, nt, nd, before / 1048576.0, after / 1048576.0,
+                          (static_cast<double>(after) - static_cast<double>(before)) / 1048576.0);
+    else
+        basalt::log::info("basalt mistral5", "prompt graphs: %s, keep keys %lld, retired %zu target and %zu draft, free memory unavailable",
+                          reason, (long long) keep_keys, nt, nd);
+    return true;
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -46,6 +91,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     core::ExpertTier* const tier = m_.tier();
     const bool has_homes = tier->main_card_homes() > 0;
     KvEnsureState st;
+    bool graph_retried = false;
     for (;;) {
         bool short_pool = false;
         std::string e;
@@ -62,6 +108,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
+        }
+        if (!graph_retried && graph_trim_enabled() && !prompt_->began()) {
+            graph_retried = true;
+            bool grew = false;
+            if (!reclaim_prompt_graphs(keys_of(positions - 1), "KV pressure", err, grew)) return false;
+            if (grew) continue;   // retry the same reservation before taking expert slots
         }
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
         if (step == KvEnsureStep::DropPromptRoom) {
@@ -132,17 +184,29 @@ void Session::kv_trim(int64_t positions) {
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
+    kv_trimmed_ = graph_trim_enabled();
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
 }
 
 void Session::kv_room_take() {
     if (prompt_->began()) return;
+    const bool trimmed = kv_trimmed_;
+    kv_trimmed_ = false;
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
     const core::OnDevice on(m_.device());
     cudaDeviceSynchronize();
     std::string e;
-    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    if (!prompt_->restore_tier(stream_, e)) {
+        basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+        return;
+    }
+    if (trimmed && graph_trim_enabled() && t->closed_wanted(0) > 0) {
+        bool grew = false;
+        if (!reclaim_prompt_graphs(keys_of(std::max<int64_t>(backed_, 1) - 1), "after KV trim", e, grew) ||
+            (grew && !prompt_->restore_tier(stream_, e)))
+            basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    }
 }
 
 std::string Session::kv_pool_line() const {

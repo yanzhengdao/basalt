@@ -305,6 +305,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         free_b += tier->lent_bytes();
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        if (trial)
+            basalt::log::info("basalt mistral5",
+                              "prompt trial round: %d, width %d x %d, need %.1f MiB (work %.1f, streams %.1f, staging %.1f), available %.1f, floor %.1f, lent %.1f, off-card %d, %s",
+                              round, rows_, extra_chunks + 1, need / 1048576.0, own / 1048576.0,
+                              extra / 1048576.0, 2 * (uint64_t) most * slot / 1048576.0, avail / 1048576.0,
+                              tier->free_floor() / 1048576.0, tier->lent_bytes() / 1048576.0, most,
+                              avail >= need ? "fit" : "short");
         if (avail >= need) break;
         // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
         if (!shrunk && !tier->partial_lend()) {
@@ -320,11 +327,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t short_b = need - avail;
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers);
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers, trial);
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
         }
+        if (trial)
+            basalt::log::info("basalt mistral5", "prompt trial lend: %s, short %.1f MiB, lent now %.1f MiB",
+                              lent ? "accepted" : "refused", short_b / 1048576.0, tier->lent_bytes() / 1048576.0);
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
             if (trial && extra_chunks <= 2 && rows_ > kMinChunk) {
                 const int half = std::max(kMinChunk, rows_ / 2);
@@ -388,6 +398,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const cudaError_t status = alloc_all();
     if (status != cudaSuccess) {
         cudaGetLastError();
+        if (trial) basalt::log::info("basalt mistral5", "prompt trial allocations: %s", cudaGetErrorString(status));
         if (status == cudaErrorMemoryAllocation) return fallback();
         free_all();
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
@@ -400,7 +411,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
         int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
         if (!ok) {   // fewer chunks a pass: those that fit
-            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            if (cudaGetLastError() == cudaErrorMemoryAllocation) {
+                if (trial) basalt::log::info("basalt mistral5", "prompt trial allocations: stopped at %d of %d chunks", s, pass);
+                break;
+            }
             free_all();
             err = "cannot allocate the prompt pass";
             return false;

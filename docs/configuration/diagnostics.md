@@ -113,6 +113,7 @@ pass; the server's queue is not counted.
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
 | `--diag-prompt-chunk N` | CLI, serve | Mistral 5 on one GPU with off-card experts: cap prompt chunks at N rows (512 to 4096 in steps of 512) and request space for up to eight chunks per pass. The actual count depends on free memory. Chunk boundaries can affect rounding. Omit for normal planning. |
 | `--diag-prompt-file` | CLI, serve | Mistral 5 on one GPU: stage file-only and pageable RAM prompt experts through two pinned buffers (at most 64 MiB combined, plus reader scratch). If setup fails, use the original copies. Log prompt timing by source. Omit for the original path. |
+| `--diag-prompt-graphs` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: retire stale decode and draft CUDA graphs before long prompts and under KV memory pressure, preserving the requested context bucket. Log the change in free memory. Off by default. |
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |

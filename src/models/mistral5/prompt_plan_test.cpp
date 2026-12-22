@@ -1,5 +1,6 @@
 // CPU tests for the prompt planner. No model file or CUDA runtime needed.
 #include "prompt_plan.hpp"
+#include <map>
 
 using namespace basalt::models::mistral5::prompt_plan;
 
@@ -19,7 +20,26 @@ static_assert(prefer_narrow(11376, 2048, 2, 1024, 8, 100, 100));
 static_assert(!prefer_narrow(11376, 2048, 2, 1024, 8, 99, 100));
 static_assert(!prefer_narrow(4096, 2048, 2, 1024, 4, 100, 100));
 
+static_assert(graph_trim_allowed(true, 1, 0, false, true, false));
+static_assert(!graph_trim_allowed(false, 1, 0, false, true, false));
+static_assert(!graph_trim_allowed(true, 2, 0, false, true, false));
+static_assert(!graph_trim_allowed(true, 1, 32, false, true, false));
+static_assert(!graph_trim_allowed(true, 1, 0, true, true, false));
+static_assert(!graph_trim_allowed(true, 1, 0, false, false, false));
+static_assert(!graph_trim_allowed(true, 1, 0, false, true, true));
+
 int main() {
+    if (diagnostic_graphs()) return 5;
+    constexpr uint64_t k = 32768, old = 16384, next = 65536;
+    std::map<uint64_t, int> target{{(k << 16) | 0x101, 1}, {(k << 16) | 0x208, 2},
+                                   {(old << 16) | 0x208, 3}, {(next << 16) | 1, 4}};
+    std::map<uint64_t, int> draft{{(k << 8) | 1, 1}, {(k << 8) | 8, 2}, {(old << 8) | 8, 3}};
+    if (stale_graph_count(target, 16, k) != 2 || erase_stale_graphs(target, 16, k) != 2 ||
+        target.size() != 2 || !target.count((k << 16) | 0x208)) return 6;
+    if (stale_graph_count(draft, 8, k) != 1 || erase_stale_graphs(draft, 8, k) != 1 ||
+        draft.size() != 2 || !draft.count((k << 8) | 8)) return 7;
+    if (erase_stale_graphs(target, 16, k) || erase_stale_graphs(draft, 8, k)) return 8;
+
     if (diagnostic_cap() != 0) return 1;
     for (int rows = 321; rows <= 3 * 16384; ++rows) {
         for (int width = 512; width <= 16384; width += 512) {

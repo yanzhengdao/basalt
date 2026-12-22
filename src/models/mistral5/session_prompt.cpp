@@ -120,7 +120,16 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    const bool began = prompt_->began();
+    if (!prompt_->end(stream_, err)) return false;
+    if (began && graph_trim_enabled() && m_.tier()->closed_wanted(0) > 0) {
+        bool grew = false;
+        if (!reclaim_prompt_graphs(keys_of(std::max<int64_t>(backed_, 1) - 1), "after prompt", err, grew)) return false;
+        if (grew && !prompt_->restore_tier(stream_, err)) return false;
+    }
+    return true;
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
@@ -147,8 +156,13 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
-    if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
+    if (graph_trim_enabled() && r.n_tokens > chunk_from() && !prompt_->began()) {
+        bool grew = false;
+        if (!reclaim_prompt_graphs(keys_of(r.pos + r.n_tokens - 1), "before prompt", err, grew))
+            return {model::Status::Error, "mistral5: " + err};
+    }
+    if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     struct StopScope {
         const std::function<bool()>*& p;

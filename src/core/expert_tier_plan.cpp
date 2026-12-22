@@ -627,8 +627,14 @@ const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) 
     return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
 }
 
-bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
-    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers, bool diagnostic) {
+    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) {
+        if (diagnostic)
+            basalt::log::info(s_.area.c_str(), "prompt trial lend refused: failed %d, scratch %d, lent %.1f MiB, partial %d, lent slots/layer %lld, mapped %d",
+                              (int) tier_failed_, (int) scratch, lent_bytes_ / 1048576.0, (int) partial_lend(),
+                              (long long) lent_per_layer_, (int) cache_.valid());
+        return false;
+    }
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
@@ -640,7 +646,12 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
+        if (more >= mapped || seg <= 0) {
+            if (diagnostic)
+                basalt::log::info(s_.area.c_str(), "prompt trial lend refused: need %.1f MiB more, mapped %.1f MiB, segment %.1f MiB",
+                                  more / 1048576.0, mapped / 1048576.0, seg / 1048576.0);
+            return false;
+        }
         keep_b = (mapped - more) / seg * seg;
     }
     std::vector<int64_t> keep((size_t) n_layers_);
