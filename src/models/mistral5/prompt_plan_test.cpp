@@ -32,17 +32,20 @@ static_assert(!graph_trim_allowed(true, 1, 0, false, true, true));
 int main() {
     if (diagnostic_graphs()) return 5;
     constexpr uint64_t k = 32768, old = 16384, next = 65536;
-    using basalt::models::mistral5::single_window_graph_key;
+    using namespace basalt::models::mistral5;
     const auto keep_partial = single_window_graph_key(k, false, 2, 8);
     const auto keep_full = single_window_graph_key(k, true, 2, 8);
-    std::map<uint64_t, int> target{{keep_partial, 1}, {keep_full, 2},
+    const auto keep_narrow = single_window_graph_key(k, false, 2, 8, 2);
+    std::map<uint64_t, int> target{{keep_partial, 1}, {keep_full, 2}, {keep_narrow, 5},
         {single_window_graph_key(old, true, 2, 8), 3}, {single_window_graph_key(next, false, 0, 1), 4}};
-    std::map<uint64_t, int> draft{{(k << 8) | 1, 1}, {(k << 8) | 8, 2}, {(old << 8) | 8, 3}};
-    if (stale_graph_count(target, kTargetGraphShift, k) != 2 || erase_stale_graphs(target, kTargetGraphShift, k) != 2 ||
-        target.size() != 2 || !target.count(keep_partial) || !target.count(keep_full)) return 6;
-    if (stale_graph_count(draft, kDraftGraphShift, k) != 1 || erase_stale_graphs(draft, kDraftGraphShift, k) != 1 ||
-        draft.size() != 2 || !draft.count((k << 8) | 8)) return 7;
-    if (erase_stale_graphs(target, kTargetGraphShift, k) || erase_stale_graphs(draft, kDraftGraphShift, k)) return 8;
+    const auto keep_draft_gpu = draft_graph_key(k, 4, false);
+    const auto keep_draft_ram = draft_graph_key(k, 4, true);
+    std::map<uint64_t, int> draft{{keep_draft_gpu, 1}, {keep_draft_ram, 2}, {draft_graph_key(old, 4, true), 3}};
+    if (stale_graph_count(target, single_window_graph_keys, k) != 2 || erase_stale_graphs(target, single_window_graph_keys, k) != 2 ||
+        target.size() != 3 || !target.count(keep_partial) || !target.count(keep_full) || !target.count(keep_narrow)) return 6;
+    if (stale_graph_count(draft, draft_graph_keys, k) != 1 || erase_stale_graphs(draft, draft_graph_keys, k) != 1 ||
+        draft.size() != 2 || !draft.count(keep_draft_gpu) || !draft.count(keep_draft_ram)) return 7;
+    if (erase_stale_graphs(target, single_window_graph_keys, k) || erase_stale_graphs(draft, draft_graph_keys, k)) return 8;
 
     using P = ShortPrefill::Path;
     ShortPrefill short_read;

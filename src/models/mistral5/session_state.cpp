@@ -37,8 +37,8 @@ bool Session::graph_trim_enabled() const {
 bool Session::reclaim_prompt_graphs(int64_t keep_keys, const char* reason, std::string& err, bool& grew) {
     grew = false;
     if (!graph_trim_enabled() || prompt_->began()) return true;
-    const auto nt = prompt_plan::stale_graph_count(graphs_, prompt_plan::kTargetGraphShift, keep_keys);
-    const auto nd = prompt_plan::stale_graph_count(ds_.graphs, prompt_plan::kDraftGraphShift, keep_keys);
+    const auto nt = prompt_plan::stale_graph_count(graphs_, single_window_graph_keys, keep_keys);
+    const auto nd = prompt_plan::stale_graph_count(ds_.graphs, draft_graph_keys, keep_keys);
     if (!nt && !nd) return true;
     const core::OnDevice on(m_.device());
     const auto sync = cudaStreamSynchronize(stream_);
@@ -239,7 +239,7 @@ bool Session::evict_graphs(int64_t keep_keys) {
             }
         }
         for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();) {
-            if ((int64_t) (it->first >> 8) != keep_keys) {
+            if (draft_graph_keys(it->first) != keep_keys) {
                 it = ds_.graphs.erase(it);
                 removed = true;
             } else {

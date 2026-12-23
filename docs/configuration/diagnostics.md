@@ -112,15 +112,15 @@ line gives actual reuse, which can still include a shorter shared prefix. The ch
 | `--diag-gpu-check` | CLI | With `--tokens-file`, `--max-new N` and two or more cards: the prompt and N greedy steps, each step's logits recorded (`--diag-gpu-trace FILE`) or compared with a reference run's (`--diag-gpu-ref FILE`, which feeds the reference's picks so every step sees the same context): bitwise steps, greedy identity, KLD (mean and worst step), top-1 ([several GPUs](../architecture/multi-gpu.md)). |
 | `--diag-gpu-cut L` | CLI, serve | With `gpu-mode split`: the first layer of the second card, in place of the cut the shares make. One flag for every model. |
 | `--diag-gpu-same` | serve | Flash-Next with `gpu-mode split` and `--diag-gpu-cut L`: both stages of the split on GPU 0, the split's reference. |
-| `--diag-prompt-chunk N` | CLI, serve | Mistral 5 on one GPU with off-card experts: cap prompt chunks at N rows (512 to 4096 in steps of 512) and request space for up to eight chunks per pass. The actual count depends on free memory. Chunk boundaries can affect rounding. Omit for normal planning. |
-| `--diag-prompt-file` | CLI, serve | Mistral 5 on one GPU: stage file-only and pageable RAM prompt experts through two pinned buffers (at most 64 MiB combined, plus reader scratch). If setup fails, use the original copies. Log prompt timing by source. Omit for the original path. |
-| `--diag-prompt-graphs` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: retire stale decode and draft CUDA graphs before long prompts and under KV memory pressure, preserving the requested context bucket. Log the change in free memory. Off by default. |
-| `--diag-prompt-short` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: learn the cost of short incremental text reads (64 to 1024 rows) by context bucket. For 321 to 1024 rows, choose windows only when measured cost predicts at least 20% savings; periodically probe the chunk path. Log decisions. Off by default; chunk boundaries may affect rounding. |
 | `--diag-main-card-bits` | CLI, serve | Flash-Next: the other cards' stages run the main card's cuBLAS algorithms and plan by its SM count, so a peer's prompt stages and a split are bitwise against the main card (and `--diag-gpu-same`). A normal run lets each card use its own, which costs nothing and keeps the BF16 KLD level; the flag costs a little prefill speed. |
 | `--diag-fixed-experts` | CLI, serve | Flash-Next: a prompt's experts all run on the GPU and a window's verifiers see none in VRAM, so the CPU pool computes every window row; two placements of the same experts (a split and its `--diag-gpu-same` reference) then compute the same rows. |
 | `--diag-dump DIR` | CLI | DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's). |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting. |
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
+| `--diag-prompt-chunk N` | CLI, serve | Mistral 5 on one GPU with off-card experts: cap prompt chunks at N rows (512 to 4096 in steps of 512) and request space for up to eight chunks per pass. The actual count depends on free memory. Chunk boundaries can affect rounding. Omit for normal planning. |
+| `--diag-prompt-file` | CLI, serve | Mistral 5 on one GPU: stage file-only and pageable RAM prompt experts through two pinned buffers (at most 64 MiB combined, plus reader scratch). If setup fails, use the original copies. Log prompt timing by source. Omit for the original path. |
+| `--diag-prompt-graphs` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: retire stale decode and draft CUDA graphs before long prompts and under KV memory pressure, preserving the requested context bucket. Log the change in free memory. Off by default. |
+| `--diag-prompt-short` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: learn the cost of short incremental text reads (64 to 1024 rows) by context bucket. For 321 to 1024 rows, choose windows only when measured cost predicts at least 20% savings; periodically probe the chunk path. Log decisions. Off by default; chunk boundaries may affect rounding. |
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
@@ -186,7 +186,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
-`basalt-device` (the build folder, or an unpacked release's `bin/`): `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
+`basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
 ## Experiment keys (`--exp`)
 
@@ -212,7 +212,8 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 
 On a terminal, the [server log](../running.md#the-console-log) highlights loading, prompt reading and generation.
 Green marks `ready`, `loaded` and `end=stop`. Yellow marks warnings and `end=length`. Red marks errors.
-Redirected output stays plain, as does output with `TERM=dumb`.
+Redirected output stays plain, as does output with `TERM=dumb` or a nonempty `NO_COLOR`.
+Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`auto`, `on`, or `off`) to override the default `auto` mode; `--log-colors` takes precedence over `BASALT_LOG_COLORS`. `on` always wraps the console stream in ANSI colors even when redirected or with `TERM=dumb` or `NO_COLOR`; `off` disables color. The browser's log buffer stays plain.
 
 ## Environment variables
 
@@ -220,7 +221,8 @@ Redirected output stays plain, as does output with `TERM=dumb`.
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | Narrows the cards the engine sees; `gpu` numbers count within its list ([GPUs](gpus.md)). |
 | `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
-| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable all [console colors](#console-colors) in the server. |
+| `NO_COLOR` | Set to any nonempty value (such as `1`) to disable [console colors](#console-colors) in the server when using `auto` mode. |
+| `BASALT_LOG_COLORS` | [Console color](#console-colors) mode when `--log-colors` is not passed: `auto` (default, also when unset or empty), `on`, or `off`. Any other nonempty value fails at startup when selected. |
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
 | `BASALT_QSA_UNION_CAP` | Qwen4-35B-A3B and Flash-Next prompt reads: cap of the sparse-attention union kernel in blocks, 1 up to its limit. For sweeps; the output is deterministic for a cap. |
 | `BASALT_QSA_DUMP` | Path: append each prompt chunk's sparse-attention selection to this file, to compare with another implementation. |
