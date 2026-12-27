@@ -131,8 +131,6 @@ to find the first difference. The engine's prompt read line reports how many tok
 | `--diag-dump DIR` | CLI | DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's). |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting. |
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
-| `--diag-prompt-chunk N` | CLI, serve | Mistral 5 on one GPU with off-card experts: cap prompt chunks at N rows (512 to 4096 in steps of 512) and request space for up to eight chunks per pass. The actual count depends on free memory. Chunk boundaries can affect rounding. Omit for normal planning. |
-| `--diag-prompt-file` | CLI, serve | Mistral 5 on one GPU: stage file-only and pageable RAM prompt experts through two pinned buffers (at most 64 MiB combined, plus reader scratch). If setup fails, use the original copies. Log prompt timing by source. Omit for the original path. |
 | `--diag-prompt-graphs` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: retire stale decode and draft CUDA graphs before long prompts and under KV memory pressure, preserving the requested context bucket. Log the change in free memory. Off by default. |
 | `--diag-prompt-short` | CLI, serve | Mistral 5 on one GPU with one slot and off-card experts: learn the cost of short incremental text reads (64 to 1024 rows) by context bucket. For 321 to 1024 rows, choose windows only when measured cost predicts at least 20% savings; periodically probe the chunk path. Log decisions. Off by default; chunk boundaries may affect rounding. |
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
@@ -157,7 +155,7 @@ including text and any interleaved work. Reusing cached embeddings skips the enc
 
 ### CPU expert pool measurements
 
-On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+On a hybrid CPU, an SMT CPU or a WSL2 guest comparing two counts, look in the engine log for `expert pool: comparing`. The comparison counts
 CPU decode batches that have work. A generated token can account for several batches or none.
 The final `active workers` line names the chosen count. If the pool shuts down early, the log
 gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
@@ -195,10 +193,10 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
-| `--power-label W` | read from the GPU | The power limit to print. |
+| `--power-label W` | read from the GPU | The power limit to print. With `--community`, supply the system limit in watts for an [integrated GPU](../arm64.md). Discrete cards require the limit read by NVML. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
-| `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
+| `--community`, `--submitter NAME`, `--notes TEXT`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
 `basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
@@ -234,7 +232,7 @@ Pass `--log-colors {auto,on,off}` (CLI or config) or set `BASALT_LOG_COLORS` (`a
 | Variable | What it does |
 | --- | --- |
 | `CUDA_VISIBLE_DEVICES` | Narrows the cards the engine sees; `gpu` numbers count within its list ([GPUs](gpus.md)). |
-| `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
+| `CUBLAS_WORKSPACE_CONFIG` | When unset, adapters that supply their own cuBLAS workspaces (currently `qwen4exp` and `mistral5`) set `:16:8` for the default pool. An explicit value takes precedence; other adapters leave it unchanged. |
 | `NO_COLOR` | Set to any nonempty value (such as `1`) to disable [console colors](#console-colors) in the server when using `auto` mode. |
 | `BASALT_LOG_COLORS` | [Console color](#console-colors) mode when `--log-colors` is not passed: `auto` (default, also when unset or empty), `on`, or `off`. Any other nonempty value fails at startup when selected. |
 | `BASALT_I8_RASTER` | The int8 prompt GEMM's raster group in token tiles: `0` tokens fastest, N that many tiles a group. Unset: tokens fastest below 64 MB of L2, 4 tiles above. |
