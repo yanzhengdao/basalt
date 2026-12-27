@@ -111,6 +111,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (m_.experts()->copy_bytes()) {
             if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
             continue;
+        }
         if (!graph_retried && graph_trim_enabled() && !prompt_->began()) {
             graph_retried = true;
             bool grew = false;
