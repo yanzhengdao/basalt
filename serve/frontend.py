@@ -161,12 +161,13 @@ def llama_budget(value) -> dict:
     return {"reasoning_effort": "max"} if value < 0 else budget_effort(value)
 
 
-def preserve_kwargs(value) -> dict:
+def preserve_kwargs(value, allow_current: bool = False) -> dict:
     """llama.cpp's chat_template_kwargs.preserve_reasoning: keep earlier turns' thinking in the prompt."""
     if value is None:
         return {}
-    if not isinstance(value, bool):
-        raise ValueError(f"preserve_reasoning: expected true or false, not {value!r}")
+    if not isinstance(value, bool) and not (allow_current and value == "current"):
+        choices = "true, false or current" if allow_current else "true or false"
+        raise ValueError(f"preserve_reasoning: expected {choices}, not {value!r}")
     return {"preserve_reasoning": value}
 
 
@@ -696,7 +697,8 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, late_system: bool = False, *, allow_current_reasoning: bool = False
+                       ) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
     a system turn after the first message (place_late_system)."""
     messages = []
@@ -737,8 +739,12 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    functions = [t.get("function", t) if t.get("type") == "function" else t
-                 for t in _tool_list(req.get("tools"), "function")]
+    functions = []
+    for t in _tool_list(req.get("tools"), "function"):
+        fn = t.get("function", t) if t.get("type") == "function" else t
+        if fn is not t and t.get("strict") is True and "strict" not in fn:
+            fn = {**fn, "strict": True}
+        functions.append(fn)
     tools = stable_tool_order(functions, lambda t: t["name"]) or None
     # Thinking, strongest first: off from any field (enable_thinking false, an effort of none, reasoning_budget 0,
     # a "reasoning": {"enabled": false}), then chat_template_kwargs.reasoning_effort, "reasoning_effort" or
@@ -765,7 +771,7 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
         kwargs["enable_thinking"] = False
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
-    kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
+    kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning"), allow_current_reasoning))
     if "terse" in template_kw:                       # Qwen4: the Sharp terse block (opt-in)
         if not isinstance(template_kw["terse"], bool):
             raise ValueError(f"chat_template_kwargs.terse: expected true or false, not {template_kw['terse']!r}")
@@ -847,8 +853,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
     eager, deferred = [], []
     for t in _tool_list(req.get("tools"), None):
         target = deferred if t.get("defer_loading") is True else eager
-        target.append({"name": t["name"], "description": t.get("description") or "",
-                       "parameters": t.get("input_schema") or {}})
+        tool = {"name": t["name"], "description": t.get("description") or "",
+                "parameters": t.get("input_schema") or {}}
+        if t.get("strict") is True:
+            tool["strict"] = True
+        target.append(tool)
     # A search can add many tools at once. Only the names in the prompt prefix decide its stable order.
     eager = stable_tool_order(eager, lambda t: t["name"])
     tools = ToolsWithDeferred(eager, deferred) if deferred else eager or None
@@ -888,8 +897,20 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
                 calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": tool_result(block.get("content")),
-                                 "_call_id": block.get("tool_use_id")})
+                failed = block.get("is_error", False)
+                if not isinstance(failed, bool):
+                    raise ValueError("tool_result is_error must be a boolean")
+                result = tool_result(block.get("content"))
+                if failed:
+                    # The templates see the result content, not the Messages API flag.
+                    marker = "[tool error]\n" if result else "[tool error]"
+                    if isinstance(result, list):
+                        result.insert(0, {"type": "text", "text": marker})
+                    elif isinstance(result, TextParts):
+                        result = TextParts([marker, *result.parts])
+                    else:
+                        result = marker + result
+                messages.append({"role": "tool", "content": result, "_call_id": block.get("tool_use_id")})
         if parts or calls or reasoning:
             out = {"role": role, "content": _parts_of(parts)}
             if reasoning:

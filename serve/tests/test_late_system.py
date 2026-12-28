@@ -124,7 +124,8 @@ class SystemPromptAnywhere(unittest.TestCase):
         # the first message is no later one, also when the last is a result
         self.assertTrue(self.dialect.template("").render(turns[:-1]).startswith(self.HEAD))
         call["reasoning_content"] = "T"     # it is no new turn of the user's: the reasoning before it stays
-        self.assertIn("[THINK]T[/THINK]", self.dialect.template("").render(turns, preserve_thinking=False))
+        self.assertIn("[THINK]T[/THINK]", self.dialect.template("").render(turns, preserve_thinking="current"))
+        self.assertNotIn("[THINK]T[/THINK]", self.dialect.template("").render(turns, preserve_thinking=False))
 
     def test_the_other_apis_keep_the_role_too(self):
         turns = [{"role": "user", "content": "u1"}, self.S2, {"role": "user", "content": "u2"}]

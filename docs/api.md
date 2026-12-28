@@ -20,6 +20,8 @@ check that both pages still render.
   whose prompt formats take a system turn anywhere. On Mistral 5 Nano, one after a tool result is sent as a user message
   in its place. On the other models it is sent as a user message in its place, and so
   is one that holds a picture.
+- On `/v1/messages`, set `"is_error": true` on a failed `tool_result`. The model sees `[tool error]`
+  before the result, including any pictures. Omitting the flag or setting it to `false` leaves the result unchanged.
 - On `/v1/messages` and `/v1/messages/count_tokens`, tools with `defer_loading: true` stay out of the prompt
   prefix. A client-side search returns `{"type": "tool_reference", "tool_name": "read_file"}` blocks inside
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
